@@ -120,8 +120,16 @@ impl ViewerControl {
     }
 
     /// One `key-binding` client message from mpv: `state` is its second argument ("d-", "u-", "r-", "p-", with
-    /// "m" in place of "-" for mouse buttons), `key_name` the third ("Ctrl+a", "MBTN_LEFT").
+    /// "m" in place of "-" for mouse buttons), `key_name` the third ("Ctrl+a", "MBTN_LEFT"). A wheel step is taken
+    /// as a whole notch; [`Self::key_binding_scaled`] says how much of one it is.
     pub fn key_binding(&mut self, state: &str, key_name: &str) {
+        self.key_binding_scaled(state, key_name, 1.0);
+    }
+
+    /// [`Self::key_binding`] with mpv's fifth argument, `scale`: how many notches a wheel step is worth. A mouse
+    /// wheel says 1; a touchpad sends many steps of a fraction each, and the host gets each as that fraction of a
+    /// notch (a whole notch per step made a touchpad scroll the host many times too far).
+    pub fn key_binding_scaled(&mut self, state: &str, key_name: &str, scale: f64) {
         if !self.granted() {
             return;
         }
@@ -129,8 +137,9 @@ impl ViewerControl {
         let phase = state.as_bytes().first().copied().unwrap_or(b'p');
         match input {
             Input::Wheel { axis, direction } => {
-                if phase != b'u' {
-                    self.push(Event { kind: EventKind::Wheel, mods: mods.0, code: axis as u32, arg: direction as i16 * 120 });
+                let arg = (f64::from(direction) * 120.0 * scale).round() as i16; // `as` saturates
+                if phase != b'u' && arg != 0 {
+                    self.push(Event { kind: EventKind::Wheel, mods: mods.0, code: axis as u32, arg });
                 }
             }
             Input::Button(button) => match phase {

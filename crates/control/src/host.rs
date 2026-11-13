@@ -602,6 +602,20 @@ mod tests {
         assert_eq!(rec.take(), ["Backspace down", "Backspace down", "Backspace up", "wheel 0 -120", "中 down", "中 up"]);
     }
 
+    #[test]
+    fn touchpad_scrolling_sends_fractions_of_a_notch() {
+        let (mut viewer, mut host, rec) = pair(Grant::Allow);
+        let mut now = 0;
+        exchange(&mut viewer, &mut host, &mut now, 3);
+        // states as mpv 0.41 writes them (a third character for cancelled keys); each touchpad step is worth a fraction
+        viewer.key_binding_scaled("p--", "WHEEL_UP", 0.1);
+        viewer.key_binding_scaled("p--", "WHEEL_DOWN", 0.25);
+        viewer.key_binding_scaled("p--", "Shift+WHEEL_RIGHT", 2.0);
+        viewer.key_binding_scaled("p--", "WHEEL_DOWN", 0.001); // less than 1/120 of a notch: nothing to send
+        exchange(&mut viewer, &mut host, &mut now, 3);
+        assert_eq!(rec.take(), ["wheel 0 12", "wheel 0 -30", "mod1 down", "wheel 1 240", "mod1 up"]);
+    }
+
     #[derive(Clone, Default)]
     struct Activations(Arc<Mutex<Vec<bool>>>);
 

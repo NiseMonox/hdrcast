@@ -272,7 +272,8 @@ function Root() {
 }
 
 window.addEventListener('keydown', (e) => {
-  if (e.ctrlKey && e.altKey && e.key.toLowerCase() === 'o') {
+  // On a Mac, Option makes the letter another character ("ø"): the key's code still says O.
+  if (e.ctrlKey && e.altKey && (e.key.toLowerCase() === 'o' || e.code === 'KeyO')) {
     e.preventDefault();
     expand(!view.expanded);
   } else if (e.key === 'Escape' && view.expanded) {
