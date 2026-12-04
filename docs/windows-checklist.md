@@ -367,6 +367,18 @@ remux 子进程的 `inputbw=5465531`，观众走 `ffmpeg -f data` → 守卫 →
 - [ ] 不该传的不传：控制开始前主播剪贴板里已有的；**只看不控** 之后复制的；任一边关掉设置后复制的（另一边日志 `[clipboard] not shared: … has it switched off`）；复制的文件（对方剪贴板不变）。
 - [ ] 一边是 0.3.11：控制照常；新版本那边 5 s 后日志 `[clipboard] not shared: … runs a version without it`。
 
+## 21. 单独点一下 Shift（0.3.13；design §9 "单独点一下 Shift"）
+
+观众要 0.3.13，主播 0.3.12 或更新就行。
+
+- [ ] 单机回环（见下，观众接管控制，主播是 dry run）：在观众的播放窗口里单独点一下 `Shift`：主播日志 `[control] (dry run) <观众>: Shift down`
+      紧跟 `… Shift up`，中间没有别的；观众日志第一次有 `[control] a Shift pressed by itself went to the host (input methods switch language on it)`。
+      `Shift+a`（主播日志只有 `a character key down` / `up`）、`Ctrl+Shift`（什么都没有）、按住 `Shift` 点一下（`Shift down` 和鼠标键在一起）：都没有单独的一对 Shift。
+- [ ] 两台电脑（主播用微软拼音或搜狗，单按 `Shift` 切中英文）：控制着主播、主播开着记事本，观众单独点一下 `Shift`：主播的输入法在中、英之间切换，再点切回来。
+      点完马上打字：先切换再打字。`Shift+字母` 打大写、按住 `Shift` 点选一段字、按住 `Shift` 滚轮：都不切换；`Ctrl+Shift`、`Alt+Shift` 不切换主播的键盘布局。
+- [ ] 按住 `Shift` 去点别的窗口再松开、按住 `Shift` 点回播放窗口再松开：主播的都不切换。
+- [ ] 主播是 0.3.11：单点 `Shift` 没反应（和以前一样），别的键照常。
+
 ## 单机回环（不碰真实群组、路由器和朋友）
 
 开发时在一台电脑上同时跑主播和观众：

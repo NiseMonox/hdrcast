@@ -815,6 +815,132 @@ mod tests {
         assert_eq!(rec.take(), ["mod4 down", "Tab down", "Tab up", "mod4 up"]);
     }
 
+    /// A viewer in control, a Mac (`mac`) or a PC, whose player has the keyboard with nothing held.
+    fn keyboard_pair(mac: bool) -> (ViewerControl, HostControl, Recorder, i64) {
+        let rec = Recorder::default();
+        let mut host = HostControl::new(&KEY, Grant::Allow, Box::new(rec.clone()));
+        let mut viewer = ViewerControl::new(&KEY, true, 0).with_mac_keyboard(mac);
+        let mut now = 0;
+        exchange(&mut viewer, &mut host, &mut now, 3);
+        keyboard(&mut viewer, &mut host, &mut now, Some(0));
+        assert!(rec.take().is_empty());
+        (viewer, host, rec, now)
+    }
+
+    /// The reading shows nothing held any more, three times (63 ms): long enough for a Shift let go of to be sent.
+    fn let_go(viewer: &mut ViewerControl, host: &mut HostControl, now: &mut i64) {
+        for _ in 0..3 {
+            keyboard(viewer, host, now, Some(0));
+        }
+    }
+
+    #[test]
+    fn a_shift_pressed_by_itself_reaches_the_host_as_one_tap() {
+        for mac in [false, true] {
+            let (mut viewer, mut host, rec, mut now) = keyboard_pair(mac);
+            keyboard(&mut viewer, &mut host, &mut now, Some(Mods::SHIFT));
+            keyboard(&mut viewer, &mut host, &mut now, Some(Mods::SHIFT));
+            assert!(rec.take().is_empty(), "mac {mac}: nothing while it is held");
+            keyboard(&mut viewer, &mut host, &mut now, Some(0));
+            assert!(rec.take().is_empty(), "mac {mac}: a key pressed with it may still be on its way from mpv");
+            let_go(&mut viewer, &mut host, &mut now);
+            assert_eq!(rec.take(), ["mod1 down", "mod1 up"], "mac {mac}");
+            assert_eq!(viewer.shift_taps(), 1);
+            assert!(!viewer.modifiers_live(), "mac {mac}: Shift is not one of a Mac's three");
+
+            // twice in a row: the first goes as soon as the second comes
+            keyboard(&mut viewer, &mut host, &mut now, Some(Mods::SHIFT));
+            keyboard(&mut viewer, &mut host, &mut now, Some(0));
+            keyboard(&mut viewer, &mut host, &mut now, Some(Mods::SHIFT));
+            assert_eq!(rec.take(), ["mod1 down", "mod1 up"], "mac {mac}");
+            let_go(&mut viewer, &mut host, &mut now);
+            assert_eq!(rec.take(), ["mod1 down", "mod1 up"], "mac {mac}");
+
+            // a key typed right after it: the tap first (an input method switched, then the letter)
+            keyboard(&mut viewer, &mut host, &mut now, Some(Mods::SHIFT));
+            keyboard(&mut viewer, &mut host, &mut now, Some(0));
+            viewer.key_binding("d-", "h");
+            viewer.key_binding("u-", "h");
+            exchange(&mut viewer, &mut host, &mut now, 2);
+            assert_eq!(rec.take(), ["mod1 down", "mod1 up", "h down", "h up"], "mac {mac}");
+            let_go(&mut viewer, &mut host, &mut now);
+            assert!(rec.take().is_empty(), "mac {mac}: sent once");
+            assert_eq!(viewer.shift_taps(), 4);
+        }
+    }
+
+    #[test]
+    fn a_shift_used_with_something_else_does_not_act_by_itself() {
+        for mac in [false, true] {
+            let (mut viewer, mut host, rec, mut now) = keyboard_pair(mac);
+            // a capital letter
+            keyboard(&mut viewer, &mut host, &mut now, Some(Mods::SHIFT));
+            viewer.key_binding("d-", "A");
+            viewer.key_binding("u-", "A");
+            let_go(&mut viewer, &mut host, &mut now);
+            assert_eq!(rec.take(), ["A down", "A up"], "mac {mac}");
+            // a click and a wheel step with it (selecting, scrolling sideways)
+            keyboard(&mut viewer, &mut host, &mut now, Some(Mods::SHIFT));
+            viewer.key_binding("d-", "Shift+MBTN_LEFT");
+            viewer.key_binding("u-", "Shift+MBTN_LEFT");
+            let_go(&mut viewer, &mut host, &mut now);
+            keyboard(&mut viewer, &mut host, &mut now, Some(Mods::SHIFT));
+            viewer.key_binding("p-", "Shift+WHEEL_UP");
+            let_go(&mut viewer, &mut host, &mut now);
+            assert_eq!(
+                rec.take(),
+                ["mod1 down", "Left down", "Left up", "mod1 up", "mod1 down", "wheel 0 120", "mod1 up"],
+                "mac {mac}"
+            );
+
+            // with another modifier, held first or pressed while Shift is (a PC's Ctrl+Shift, a Mac's Command+Shift)
+            let other = if mac { Mods::META } else { Mods::CTRL };
+            keyboard(&mut viewer, &mut host, &mut now, Some(Mods::SHIFT));
+            keyboard(&mut viewer, &mut host, &mut now, Some(Mods::SHIFT | other));
+            keyboard(&mut viewer, &mut host, &mut now, Some(other));
+            let_go(&mut viewer, &mut host, &mut now);
+            keyboard(&mut viewer, &mut host, &mut now, Some(other));
+            keyboard(&mut viewer, &mut host, &mut now, Some(other | Mods::SHIFT));
+            keyboard(&mut viewer, &mut host, &mut now, Some(other));
+            let_go(&mut viewer, &mut host, &mut now);
+            let seen = rec.take();
+            assert!(!seen.iter().any(|e| e.starts_with("mod1")), "mac {mac}: {seen:?}");
+
+            // already held when the player got the keyboard (a Shift+click into its window)
+            keyboard(&mut viewer, &mut host, &mut now, None);
+            keyboard(&mut viewer, &mut host, &mut now, Some(Mods::SHIFT));
+            let_go(&mut viewer, &mut host, &mut now);
+            // still held when the keyboard went to another window
+            keyboard(&mut viewer, &mut host, &mut now, Some(Mods::SHIFT));
+            keyboard(&mut viewer, &mut host, &mut now, None);
+            let_go(&mut viewer, &mut host, &mut now);
+            assert!(rec.take().is_empty(), "mac {mac}");
+            assert_eq!(viewer.shift_taps(), 0);
+        }
+    }
+
+    #[test]
+    fn a_key_typed_with_shift_counts_whether_mpv_or_the_reading_is_first() {
+        for mac in [false, true] {
+            let (mut viewer, mut host, rec, mut now) = keyboard_pair(mac);
+            // mpv's capital letter arrives before the reading shows Shift down
+            viewer.key_binding("d-", "A");
+            viewer.key_binding("u-", "A");
+            keyboard(&mut viewer, &mut host, &mut now, Some(Mods::SHIFT));
+            let_go(&mut viewer, &mut host, &mut now);
+            assert_eq!(rec.take(), ["A down", "A up"], "mac {mac}");
+
+            // the reading shows Shift let go before mpv's key arrives
+            keyboard(&mut viewer, &mut host, &mut now, Some(Mods::SHIFT));
+            keyboard(&mut viewer, &mut host, &mut now, Some(0));
+            viewer.key_binding("d-", "Shift+ENTER");
+            viewer.key_binding("u-", "Shift+ENTER");
+            let_go(&mut viewer, &mut host, &mut now);
+            assert_eq!(rec.take(), ["mod1 down", "Enter down", "Enter up", "mod1 up"], "mac {mac}");
+            assert_eq!(viewer.shift_taps(), 0);
+        }
+    }
+
     #[test]
     fn repeats_wheel_and_text_reach_the_host() {
         let (mut viewer, mut host, rec) = pair(Grant::Allow);

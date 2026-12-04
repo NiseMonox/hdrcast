@@ -1186,9 +1186,9 @@ answer: "hdrcast/v1/answer-device" gid  sid  t  ok(true|false)  reason  cands  �
   这个段只在主播允许期间启用（拖拽不会拖动播放器窗口：`--window-dragging=no` 一直开着，§3.1）；`Ctrl+Alt+ENTER`（本地切全屏）和 `Ctrl+Alt+O`
   （悬浮窗，§3.3）留给播放器自己，`Esc` 和其余的键都给主播。窗口的关闭按钮不是键，控制时也是停止观看。
 - mpv 报的字符已经带了 Shift（`A`、`!`），修饰键只作为别的键的前缀出现（`Ctrl+c`），单独按 Shift / Ctrl 不会上报。
-  Mac 观众另外自己读系统的修饰键，单独按、按住都能到主播（0.3.12 起，见下面"Mac 的键盘"）。
+  Mac 观众另外自己读系统的修饰键，单独按、按住都能到主播（0.3.12 起，见下面"Mac 的键盘"）；单独点一下 `Shift` 两种观众都能到（0.3.13 起，见下面"单独点一下 Shift"）。
 - 播放器有没有键盘：观察 mpv 的 `focused` 属性（Windows：窗口的 `WM_SETFOCUS` / `WM_KILLFOCUS`；macOS：mpv 是不是前台程序，`NSApp.isActive`）。
-  用在 Mac 的修饰键和剪贴板（§9.3）上；mpv 没说之前当作没有（Windows 上剪贴板当作有）。
+  用在观众自己读的修饰键和剪贴板（§9.3）上；mpv 没说之前当作没有（Windows 上剪贴板当作有）。
 
 **报文**（旁路通道的载荷）：
 
@@ -1205,7 +1205,8 @@ answer: "hdrcast/v1/answer-device" gid  sid  t  ok(true|false)  reason  cands  �
   （让主播知道请求还在，也拿回授权状态）。5 s 没有任何回答 → 界面显示"这位主播没有开放"。
 - 键码：字符键就是 Unicode 码点；命名键（Enter、方向键、F1–F12、小键盘…）排在 0x110000 之后（`crates/control/src/keys.rs`，只增不改）。
   单独的修饰键（0.3.12 起，Mac 观众）是 0x120000 + 修饰键位（Ctrl 0x120002、Alt 0x120004、Meta 0x120008），键下 / 键上，
-  参数 1 表示"不是用户松开的，是观众替他松开的"（播放器失去了键盘）。0.3.11 及以前的主播不认识这些键码，跳过，和以前一样。
+  参数 1 表示"不是用户松开的，是观众替他松开的"（播放器失去了键盘）。`Shift` 是 0x120001（0.3.13 起，两种观众），只作为一次点按出现：键下后紧跟键上。
+  0.3.11 及以前的主播不认识这些键码，跳过，和以前一样；0.3.12 的主播已经认得 0x120001。
 
 **主播端执行**（`HostControl` + `Injector`）：
 
@@ -1230,7 +1231,19 @@ answer: "hdrcast/v1/answer-device" gid  sid  t  ok(true|false)  reason  cands  �
     `[control] macOS does not say which of Command, Option and Control are held: they reach the host only together with another key`；
     第一次读到时说 `[control] this Mac's Command, Option and Control keys reach the host by themselves too`。
   - 还是到不了主播的：macOS 自己先拿走的组合（`Command+Tab`、`Command+Space`、`Control+方向键` 切换 Space、截屏键），要这些得在观众端拦截键盘事件
-    （Parsec 的"沉浸模式"，要辅助功能授权），没有做；单独的 `Shift`（mpv 把 Shift 并进字符里报，单按 `Shift` 切中英文不行）。Windows 观众不变（Win 键、`Alt+Tab` 在本机就被系统拿走了）。
+    （Parsec 的"沉浸模式"，要辅助功能授权），没有做。Windows 观众的 Ctrl、Alt、Win 键不变（Win 键、`Alt+Tab` 在本机就被系统拿走了）。
+- **单独点一下 `Shift`**（0.3.13 起，Mac 和 Windows 观众；主播 0.3.12 起认得）。Windows 上的中文输入法（微软拼音、搜狗等）单独点一下 `Shift` 切中英文，
+  可 mpv 不报单独的 Shift，0.3.12 及以前从哪种观众都切不了。Shift 也不能像 Mac 的另外三个那样在主播那边一直按住：mpv 把它并进字符里报（`A`、`!`，不带 Shift 位），
+  主播执行每个键前按键带的修饰键位同步，按住的 Shift 会在每个字符前被松开又按下。所以只认"一次单独的点按"：
+  - 播放器有键盘时，观众每次轮询读系统的修饰键（Mac：上面那个读数里的 Shift 位；Windows：`GetAsyncKeyState` 的 Shift、Ctrl、Alt、Win）。
+    `Shift` 按下到松开之间 mpv 没报来别的键（包括重复）、鼠标键、滚轮，读数里也没有别的修饰键，松开后发一个 Shift 键下、紧跟一个键上（参数 0）；
+    主播照着点一下 Shift（Windows 注入 `VK_SHIFT`，带扫描码），输入法当作用户点了一下。
+  - mpv 的按键消息和系统的读数各走各的，谁先到不一定：读数显示松开后等 40 ms 再发（或者下一件事来时先发）。这期间 mpv 报来带 Shift 的键
+    （大写字母、带 `Shift+` 前缀的）说明它是和 Shift 一起按的，不发；不带的（`h`）是松开后才按的，先发 Shift 再发它。读数显示 Shift 按下之前 40 ms 内
+    mpv 已经报来带 Shift 的键，这一次也不算。
+  - 不算的：播放器拿到键盘时已经按着的（`Shift` + 点击进窗口）；松开之前播放器失去了键盘的；和别的修饰键一起按的，所以 `Ctrl+Shift`、`Alt+Shift`
+    （Windows 切键盘布局）到不了主播。Mac 的右 `Option`（AltGr）不在读数里，和它一起单按的 `Shift` 也会发。
+  - 每次会话第一次发出时日志说一句 `[control] a Shift pressed by itself went to the host (input methods switch language on it)`。
 - **指针在哪块显示器上**（`ControlHub`）：两路流（观看的、控制模式的 §11）启动时都把采集的显示器（引擎认的名字，如 `\\.\DISPLAY2`）告诉它，
   它查出这块显示器的矩形，之后放进来的会话都按它换算。0.3.7 的控制模式漏了这一步（0.3.8 修好）：只开控制模式时指针一直落在默认的 (0,0) 1920×1080 上，
   在左上角的 4K 屏上只走到观众所指位置的一半，离左上角越远偏得越多。有会话时每秒按名字重查一次矩形（分辨率和排列会变，Sunshine、Parsec
@@ -1373,7 +1386,7 @@ ack    1 | 3 | serial u32 | 这之前的块都到了 u32 | 之后 64 块的位�
 | Windows 防火墙规则 + **放行…** | 没有对应物（界面不显示这一栏）；UPnP 照做 |
 | 稳定 IPv6 地址：`GetAdaptersAddresses` 的 SuffixOrigin / DAD 状态 | `getifaddrs` + `SIOCGIFAFLAG_IN6`（跳过 temporary / deprecated） |
 | `SendInput` | Quartz 事件（`CGEventPost`），需要"辅助功能"授权；字符键按 US 键位表给键码，表里没有的当 Unicode 文本；双击靠自己数点击次数；滚轮一格 = 3 行，不足一行的量累积起来（观众用触控板时一步只有零点几格） |
-| 观众的 `Ctrl`、Win 键 | Mac 观众：`Command` 当 `Ctrl`、`Control` 当 Win 键（主播不是 Mac 时，0.3.9 起，§9）；mpv 的菜单快捷键关掉（`--macos-menu-shortcuts=no`）。单独的修饰键：播放器有键盘时读 `CGEventSourceFlagsState(HIDSystemState)`（0.3.12 起，§9） |
+| 观众的 `Ctrl`、Win 键 | Mac 观众：`Command` 当 `Ctrl`、`Control` 当 Win 键（主播不是 Mac 时，0.3.9 起，§9）；mpv 的菜单快捷键关掉（`--macos-menu-shortcuts=no`）。单独的修饰键：播放器有键盘时读 `CGEventSourceFlagsState(HIDSystemState)`（0.3.12 起，§9）；Windows 观众读 `GetAsyncKeyState`，只用来发单独点一下的 `Shift`（0.3.13 起） |
 | 剪贴板：`GetClipboardSequenceNumber` + arboard | `NSPasteboard.changeCount` + 类型列表，PNG 原样读；读内容可能被系统问用户（macOS 15.4 起的预览功能，§9.3） |
 | 悬浮窗：`EnumWindows` 找 mpv 的窗口，切到别的程序就藏起来 | `CGWindowListCopyWindowInfo` 找 mpv 的窗口，别的程序的窗口压到悬浮窗时藏起来；mpv 用 `--native-fs=no` 在同一个 Space 里全屏（0.3.9 起，§3.3） |
 | 剪贴板里有邀请时自动提示 | 不做（macOS 会向用户报告每一次读剪贴板）；用 **我有邀请码** / **粘贴邀请码** |

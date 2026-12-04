@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use crate::keys::{parse_mpv_key, Input, Mods};
+use crate::keys::{parse_mpv_key, Input, Key, Mods};
 use crate::wire::{Channel, Event, EventKind, GrantState, HostMessage, ViewerMessage, MAX_EVENTS_PER_PACKET, RELEASED_UNUSED};
 
 /// Pointer moves are sent at most this often (125 Hz); the newest position wins.
@@ -15,11 +15,27 @@ const HEARTBEAT_US: i64 = 500_000;
 const UNSUPPORTED_AFTER_US: i64 = 5_000_000;
 /// Events kept while waiting for acknowledgement; beyond this the oldest are dropped and the host resynchronises.
 const MAX_PENDING: usize = 256;
-/// The modifier keys reported by themselves ([`ViewerControl::modifiers`]). Shift is left to the keys: mpv folds it
-/// into the character it reports ("A", not "Shift+a"), so a key could never say whether it was still held.
+/// The modifier keys a Mac reports held for as long as they are ([`ViewerControl::modifiers`]). Shift is not held on
+/// the host: mpv folds it into the character it reports ("A", not "Shift+a"), so a key could never say whether it was
+/// still held. A Shift pressed by itself reaches the host as one tap instead, from either kind of viewer.
 const OWN_MODIFIERS: [u8; 3] = [Mods::CTRL, Mods::ALT, Mods::META];
 /// After a key showed a modifier going down or up, the system's own reading of it may lag behind for this long.
 const MODIFIER_GRACE_US: i64 = 30_000;
+/// A Shift let go of by itself is sent this long after the reading showed it let go, or before the next thing that
+/// comes: mpv's message about a key pressed together with it can arrive after the reading (and before it).
+const LONE_SHIFT_GRACE_US: i64 = 40_000;
+
+/// Where a press of Shift stands, in the system's reading ([`ViewerControl::modifiers`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShiftPress {
+    Up,
+    /// Held, with nothing else since it went down.
+    Alone,
+    /// Held, and used with something else (or already down when the player got the keyboard): no tap.
+    Spoiled,
+    /// Let go of by itself at this time: a tap, sent after [`LONE_SHIFT_GRACE_US`] or before the next thing.
+    Released(i64),
+}
 
 /// What to show the viewer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +79,11 @@ pub struct ViewerControl {
     keyboard: bool,
     /// When a key from mpv last changed a modifier in `modifiers_held` (by its bit's position).
     modifier_set_by_key: [Option<i64>; 4],
+    shift: ShiftPress,
+    /// When a key that came with Shift last arrived while the reading did not show Shift held (yet).
+    shifted_input_us: Option<i64>,
+    /// Shift taps sent so far.
+    shift_taps: u32,
 }
 
 impl ViewerControl {
@@ -87,6 +108,9 @@ impl ViewerControl {
             modifiers_ignored: 0,
             keyboard: false,
             modifier_set_by_key: [None; 4],
+            shift: ShiftPress::Up,
+            shifted_input_us: None,
+            shift_taps: 0,
         }
     }
 
@@ -160,6 +184,16 @@ impl ViewerControl {
         }
         let Some((mods, input)) = parse_mpv_key(key_name) else { return };
         let phase = state.as_bytes().first().copied().unwrap_or(b'p');
+        // Anything that goes down (a repeat too) or turns the wheel: a Shift held now was not pressed by itself.
+        let goes_down = match input {
+            Input::Button(_) => matches!(phase, b'd' | b'p'),
+            Input::Key(_) | Input::Wheel { .. } => phase != b'u',
+        };
+        if goes_down {
+            // mpv folds Shift into a character ("A"); other keys, buttons and the wheel keep it as a prefix
+            let shifted = mods.has(Mods::SHIFT) || matches!(input, Input::Key(Key::Char(c)) if c.is_uppercase());
+            self.shift_saw_input(shifted);
+        }
         // What goes down (or turns the wheel) comes with the modifiers held at that moment; an up or a repeat only
         // says again what its down said.
         if matches!(phase, b'd' | b'p') {
@@ -193,13 +227,17 @@ impl ViewerControl {
         }
     }
 
-    /// The keyboard's Command, Option and Control keys as the system has them now ([`Mods`] bits: Meta, Alt, Ctrl;
-    /// Shift is left to the keys), while the player has the keyboard; `None` while another window has it. Call every
-    /// few milliseconds while watching. mpv reports a modifier only together with another key ("Meta+c"), so on its
-    /// own the host never heard of one; with this the host holds each for as long as it is held, and a press on its
-    /// own reaches it too (Control alone opens the Start menu of a PC, Option held over several Tabs keeps Alt+Tab's
-    /// switcher open). Nothing is reported until the system has shown one held down: where it never says (no
-    /// permission), keys stay as they were.
+    /// The keyboard's modifier keys as the system has them now ([`Mods`] bits), while the player has the keyboard;
+    /// `None` while another window has it. Call every few milliseconds while watching. mpv reports a modifier only
+    /// together with another key ("Meta+c"), so on its own the host never heard of one.
+    ///
+    /// A Shift pressed and let go of with nothing else in between reaches the host as one tap, from any viewer (a
+    /// PC's input method switches between Chinese and English on it).
+    ///
+    /// A Mac's Command, Option and Control (Meta, Alt, Ctrl) are held on the host for as long as they are held, and a
+    /// press on its own reaches it too (Control alone opens the Start menu of a PC, Option held over several Tabs
+    /// keeps Alt+Tab's switcher open). Nothing of these is reported until the system has shown one held down: where
+    /// it never says (no permission), keys stay as they were. A PC's own are left to the keys they come with.
     pub fn modifiers(&mut self, held: Option<u8>, now_us: i64) {
         self.now_us = now_us;
         if !self.granted() {
@@ -211,6 +249,11 @@ impl ViewerControl {
             // the keyboard went to another window: the host lets go, without the press counting on its own
             if self.keyboard {
                 self.keyboard = false;
+                // a Shift let go of by itself just before still counts; one held now was not let go of here
+                if let ShiftPress::Released(_) = self.shift {
+                    self.push_shift_tap();
+                }
+                self.shift = ShiftPress::Up;
                 for bit in OWN_MODIFIERS {
                     if self.modifiers_held & bit != 0 {
                         self.push_modifier(bit, false, true);
@@ -219,9 +262,14 @@ impl ViewerControl {
             }
             return;
         };
+        let gained = !self.keyboard;
+        self.keyboard = true;
+        self.track_shift(held, gained, now_us);
+        if !self.mac_keyboard {
+            return;
+        }
         let held = held & (Mods::CTRL | Mods::ALT | Mods::META);
-        if !self.keyboard {
-            self.keyboard = true;
+        if gained {
             // already down when the keyboard came (a Command+Tab back, a Control+arrow from another Space): those
             // belong to whatever happened elsewhere, and count again from their next press
             self.modifiers_ignored = held;
@@ -253,6 +301,74 @@ impl ViewerControl {
     /// The keyboard's own modifiers are being reported ([`ViewerControl::modifiers`]).
     pub fn modifiers_live(&self) -> bool {
         self.modifiers_live
+    }
+
+    /// How many times a Shift pressed by itself was sent ([`ViewerControl::modifiers`]).
+    pub fn shift_taps(&self) -> u32 {
+        self.shift_taps
+    }
+
+    /// Follows Shift in the system's reading (`held`: Shift and the other modifiers; `gained`: the player has just got
+    /// the keyboard). A press that nothing went with becomes a tap once it is let go.
+    fn track_shift(&mut self, held: u8, gained: bool, now_us: i64) {
+        let shift = held & Mods::SHIFT != 0;
+        let others = held & !Mods::SHIFT != 0;
+        if let ShiftPress::Released(at) = self.shift {
+            // before whatever comes next (Shift again, another modifier), or once no key from mpv has said that it
+            // went down with Shift still held
+            if shift || others || now_us - at >= LONE_SHIFT_GRACE_US {
+                self.push_shift_tap();
+                self.shift = ShiftPress::Up;
+            }
+        }
+        // a key that came with Shift arrived just before the reading showed Shift: the press is not one by itself
+        let shifted_key = self.shifted_input_us.is_some_and(|at| now_us - at < LONE_SHIFT_GRACE_US);
+        if shift {
+            self.shifted_input_us = None;
+        }
+        self.shift = match self.shift {
+            // not by itself: already down when the keyboard came (a Shift+click into the window), down together with
+            // another modifier, or just after a key that came with it
+            ShiftPress::Up if shift => {
+                if gained || others || shifted_key {
+                    ShiftPress::Spoiled
+                } else {
+                    ShiftPress::Alone
+                }
+            }
+            // let go in the same moment as another modifier went down: which came first cannot be told, so no tap
+            ShiftPress::Alone if !shift && others => ShiftPress::Up,
+            ShiftPress::Alone if !shift => ShiftPress::Released(now_us),
+            ShiftPress::Alone if others => ShiftPress::Spoiled,
+            ShiftPress::Spoiled if !shift => ShiftPress::Up,
+            state => state,
+        };
+    }
+
+    /// A key, a button or the wheel came from mpv (`shifted`: it says Shift was held with it). A Shift held now was
+    /// used with it; one let go of by itself a moment ago goes to the host first, unless the key says it went down
+    /// while Shift was still held (mpv's message came after the reading showed Shift let go).
+    fn shift_saw_input(&mut self, shifted: bool) {
+        match self.shift {
+            ShiftPress::Alone => self.shift = ShiftPress::Spoiled,
+            ShiftPress::Released(_) => {
+                if !shifted {
+                    self.push_shift_tap();
+                }
+                self.shift = ShiftPress::Up;
+            }
+            ShiftPress::Up if shifted => self.shifted_input_us = Some(self.now_us),
+            ShiftPress::Up | ShiftPress::Spoiled => {}
+        }
+    }
+
+    /// Shift pressed and let go of with nothing in between: its down and up together, so the host never holds a Shift
+    /// of its own ([`OWN_MODIFIERS`] says why) and it acts only as a press on its own does.
+    fn push_shift_tap(&mut self) {
+        let code = Mods::key_code(Mods::SHIFT);
+        self.push(Event { kind: EventKind::KeyDown, mods: self.modifiers_held | Mods::SHIFT, code, arg: 0 });
+        self.push(Event { kind: EventKind::KeyUp, mods: self.modifiers_held, code, arg: 0 });
+        self.shift_taps = self.shift_taps.saturating_add(1);
     }
 
     /// A key from mpv went down with `mods` held: the host hears of a modifier the system's reading has not shown
@@ -288,6 +404,8 @@ impl ViewerControl {
         self.modifiers_held = 0;
         self.keyboard = false;
         self.modifier_set_by_key = [None; 4];
+        self.shift = ShiftPress::Up;
+        self.shifted_input_us = None;
     }
 
     fn push(&mut self, event: Event) {
