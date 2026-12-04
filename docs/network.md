@@ -36,7 +36,7 @@ path ⇄ ViewerLink ⇄ mpv (127.0.0.1).
   sends from a temporary address by default, but temporary addresses change every day, and the address the packets come
   from has to be the one that was advertised, so the socket is bound to the stable address. For IPv4: the LAN address
   (for people on the same network), the public mapping learned from the signaling server's UDP echo, and the port the
-  router forwards with UPnP (§1.1).
+  router forwards, with UPnP or by hand (§1.1).
 - **Learned addresses**: when the other side's packets arrive from an address and port it never advertised (a symmetric
   NAT opens a new port for every destination), that address becomes a punch target too: the other side's NAT opened
   exactly that hole for us, so packets sent there get in.
@@ -65,7 +65,7 @@ path ⇄ ViewerLink ⇄ mpv (127.0.0.1).
 |---|---|---|
 | IPv6 | Simplest when both sides have it: then nothing below matters | Same |
 | Public IPv4 | Without IPv6, at least one side's router needs a public IPv4 address (not 10.x / 100.64-127.x / 172.16-31.x / 192.168.x) | Same |
-| Port forwarding on the router | Nothing to do by hand: while HdrCast is online or live, it forwards its own IPv4 port with UPnP, and deletes the forward when it stops (the router needs UPnP on, which most have by default) | Same (while watching) |
+| Port forwarding on the router | Nothing to do by hand: while HdrCast is online or live, it forwards its own IPv4 port with UPnP, and deletes the forward when it stops (the router needs UPnP on, which most have by default). When the router's UPnP does not work, forward one port by hand and set it as the **Fixed port** (below) | Same (while watching; no fixed port) |
 | Windows Firewall | Click **Allow…** when the **Firewall** line in the app offers it (Windows asks for administrator approval once; updates unzipped over the same `HdrCast` folder keep it, a copy in another folder needs another click; not needed on macOS) | Same (only matters when the sharer is behind a symmetric NAT) |
 | Upload | bitrate × viewers × 1.25-1.5 (§7) | Very little (only acknowledgements) |
 | Download | Very little | bitrate × 1.3 |
@@ -89,6 +89,20 @@ A side without IPv6 can only use IPv4, and that needs:
      reached the sharer from :20834. With only the firewall rule on the sharer's side, not a single packet arrived at the
      network adapter (the router dropped them all); once the router's UPnP forward was in place, it connected in under a
      second.
+3. **A fixed port, forwarded by hand (0.3.11)**, for a sharer whose router's UPnP is off or does not work (the log keeps
+   saying `[p2p] router: could not forward UDP …`). Routers can also stop answering UPnP after a firmware update.
+   - In the router, forward one UDP port (say 18652) to this computer's LAN address (the setting is called port
+     forwarding, virtual server, or static NAT; on NTT home gateways 静的IPマスカレード). Give this computer a fixed LAN
+     address in the router's DHCP settings first, or the forward points at nothing once the address changes.
+   - In HdrCast: **Settings → Network → Fixed port**, on, with the same port. Sharing then uses this port, does not ask
+     the router, and advertises the public IPv4 address with this port. The line under the setting says which LAN address
+     the forward must point at, and whether the port is in use.
+   - HdrCast cannot see a forward made by hand: it counts the port as open, and only the firewall rule can close it. When
+     a friend still gets nothing through, the sharer's log says `nothing of theirs arrived on UDP …: check that the
+     router forwards …`.
+   - Another port takes effect once nobody is watching or waiting (HdrCast joins the group again). If another program
+     has the port, or Windows reserves it (`netsh int ipv4 show excludedportrange protocol=udp`), sharing uses any free
+     port with UPnP until another port is chosen. Watching always uses any free port.
 
 ### 1.2 What the messages say when it does not connect
 
@@ -103,9 +117,10 @@ breaks), and they call the sharer "the host".
 | …did not get through: the host's PC only takes IPv4 from routers that keep ports… | The sharer's IPv4 is not open (no router forward, or no firewall rule), and this computer's router most likely is a symmetric NAT: ask the sharer to click **Allow…** and to check that UPnP is on in their router; or turn IPv6 on here |
 | …did not get through although the host takes IPv4 from any port… | The sharer's side is open, yet the packets do not arrive: a VPN / proxy / accelerator on this computer (Clash TUN, UU and the like) takes the UDP. Turn it off, or let HdrCast bypass it |
 | Panel on the sharer's **Share** page: `IPv4 closed to routers that change ports: …` | The sharer's IPv4 is not open, and after the colon it says what is missing: `no router forward (UPnP)` → turn UPnP on in the router; `no firewall rule (click Allow)` → click **Allow…**; `router behind another NAT` → there is another NAT outside the router (an ONT in router mode, or carrier-grade NAT), and forwarding cannot help |
-| Log: `[p2p] router: could not forward UDP …` | UPnP is off in the router, or the router refused the forward: the reason follows the dash (a refusal quotes the router's error code). HdrCast tries again after a minute, then less often; once UPnP is on there is no need to restart HdrCast |
+| Log: `[p2p] router: could not forward UDP …` | UPnP is off in the router, or the router refused the forward: the reason follows the dash (a refusal quotes the router's error code). HdrCast tries again after a minute, then less often; once UPnP is on there is no need to restart HdrCast. If UPnP cannot be made to work, forward a port by hand (§1.1 point 3) |
+| Log: `[p2p] fixed port: UDP … could not be used (…)` | Another program has that port, or Windows reserves it: pick another one under **Settings → Network → Fixed port**. Until then sharing uses any free port, with UPnP |
 | Sharer's log: `connected via IPv4 … (a port their router picked for this PC …)` | The other side is behind a symmetric NAT and got in through the IPv4 port this side opened: all is well |
-| Sharer's log: `left (could not connect: no candidate answered; …)` | Not a single packet from the other side arrived. After the semicolon comes the likely reason: if this side's IPv4 is open, something on their side takes the UDP; if not, open it first as the message says |
+| Sharer's log: `left (could not connect: no candidate answered; …)` | Not a single packet from the other side arrived. After the semicolon comes the likely reason: if this side's IPv4 is open, something on their side takes the UDP; if not, open it first as the message says. With a fixed port it says `nothing of theirs arrived on UDP …`: check the forward in the router (does it still point at this computer's LAN address?) before blaming their side |
 | The host's PC has no IPv6 internet connection… | The sharer has no IPv6: they turn it on as in §2 |
 | Neither side has IPv6… | Neither side has IPv6, and IPv4 did not get through either: at least one side needs IPv6 |
 | Panel on the sharer's **Share** page: `no public IPv4 found`; log: `public IPv4 check: no answer…` | The signaling server's UDP 18651 does not answer: open it in the Tencent Cloud security group (§6). The sharer tries again every minute and the viewer before every join, so nobody has to restart once it is open |
@@ -132,7 +147,7 @@ breaks), and they call the sharer "the host".
 
 ## 3. Delay presets per region, and why
 
-The viewer picks a preset under **Watch → Delay**. It goes with the join request to the sharer, whose remux process for
+The viewer picks a preset under **Watch → Connection → Delay**. It goes with the join request to the sharer, whose remux process for
 that viewer uses it (the China preset also raises oheadbw to 50 %). So in one session a viewer in Japan at 1.5 s and one
 in China at 3.5 s are both served as they should be. The presets were sized for a sharer in Japan:
 
@@ -144,7 +159,10 @@ in China at 3.5 s are both served as they should be. The presets were sized for 
 
 **Fast** (300 ms, oheadbw 25 %) is for remote control: the picture stays close behind, but there is little time for
 retransmissions, so it wants a clean connection over a short distance. With **Custom**, a delay of 3000 ms or more asks
-for oheadbw 50 % like China, anything shorter 25 %.
+for oheadbw 50 % like China, anything shorter 25 %. A preset sets the **Player buffer** too (Fast 0.5 s, the others
+1.5 s); the buffer and the **Resend headroom** (oheadbw: **Auto** is the rule just given, or a fixed 25 / 50 / 100 %) can
+also be set on their own, and **Behind live** adds it all up. The **Test** button next to a computer measures the line to
+it and suggests the figures (item 8).
 
 Why these values:
 
@@ -160,11 +178,16 @@ Why these values:
 4. The two ends negotiate the delay and the **larger** value wins (the sender's `peerlatency` against the receiver's
    `rcvlatency`). Both ends use the viewer's value, so what the viewer picks is what applies (measured:
    `msReceiveTsbPdDelay` / `msSendTsbPdDelay` in the API equal the value in the URL).
-5. End-to-end delay ≈ SRT on the receiving side (1.5-3.5 s) + mpv's `cache-pause-wait` (**Settings → Player buffer**,
-   1.5 s) + encoding (about 0.4 s), so about 3.5 s for Japan and 5.5 s for China. Measured on 2026-09-24 on one PC over
-   loopback (NVENC → SRT 1500 ms → mpv with the viewer's exact options; a UTC timestamp burnt into the picture, compared
-   through screenshots over IPC): **3.58 s**, the same three times, with mpv's `demuxer-cache-duration` steady at
-   1.55 s. The "ping 38 ms" in the app is the network round trip, not the picture delay.
+5. End-to-end delay ≈ SRT on the receiving side (1.5-3.5 s) + mpv's `cache-pause-wait` (**Watch → Connection → Player
+   buffer**, 1.5 s with the presets) + capturing, encoding and decoding (about 0.8 s), so about 3.8 s for Japan and
+   5.8 s for China. Measured on 2026-09-24 on one PC over loopback (NVENC → SRT 1500 ms → mpv with the viewer's exact
+   options; a UTC timestamp burnt into the picture, compared through screenshots over IPC): **3.58 s**, the same three
+   times, with mpv's `demuxer-cache-duration` steady at 1.55 s. Measured again on 2026-11-14 with a clock on the screen
+   (so the screen capture counts too) and the shortest settings a good line takes, 90 ms and 0.3 s: **1.19 s** with the
+   sharer's **Encoder preset** on **Balanced** and **0.84 s** on **Speed**, the same four times each. Besides the delay
+   and the buffer, that is the encoder's lookahead of 20 pictures and 2 B-frames on Balanced (0.35 s), mpv's sound
+   output, which holds 0.2 s that the picture waits for (the picture follows the sound), and about 0.25 s for capturing,
+   encoding, the pipes and decoding. The "ping 38 ms" in the app is the network round trip, not the picture delay.
 6. The delay decides how much **packet loss** the stream rides out (the retransmission window), not the picture quality:
    on a good line 1.5 s and 3.5 s look the same, one just runs two seconds later; quality only depends on the bitrate and
    the encoder preset. Viewers across the border in China should pick the China preset (3500 ms, oheadbw 50 %);
@@ -176,9 +199,20 @@ Why these values:
    reach twice the bitrate and packets wait up to 860 ms before their first send: with a delay of 1 s they arrived
    too late without any loss at all), and `inputbw` is the stream's real rate on the wire, not the video bitrate
    (docs/design.md §2.5, §2.6). Both logs now say how lossy the path is: the `[net]` lines (design.md §8.11).
+8. **The connection test** (**Test** next to each computer under **Watch**) joins the sharer like a viewer, with a delay
+   of 3000 ms so that nothing is cut short, and measures for 20 s how late each SRT packet arrives against its own
+   timestamp (first sends and resends apart), how many go missing, and the round trip. It suggests the shortest delay
+   that covers the latest first sends, one resend (34 ms to notice the gap + RTT + 4 × RTTVar) and as many more resends
+   as the loss rate calls for (in live mode libsrt asks again every max(20 ms, (RTT + 4 × RTTVar) / 2), not every
+   300 ms), plus 15 % and 10 ms, never below the table in item 2; a player buffer by how the line did (0.3 / 0.8 /
+   1.5 s); and a headroom of at least 1.65 × the loss rate. **Use These Settings** sets all three
+   (docs/design.md §5.1). On one PC it suggested 90 ms and 0.3 s, and watching with them held without a stall. That is
+   still far from the 21 ms of **Control mode**, which leaves out SRT's resends, the player's buffer and the encoder's
+   lookahead altogether.
 
-> Viewers can tune it themselves: if the picture keeps stalling (mpv buffering again and again), stop, add 500 ms under
-> **Watch → Delay → Custom** and connect again; on a good line go down instead.
+> Viewers can tune it themselves: run **Test** on the computer they watch (item 8), or, if the picture keeps stalling
+> (mpv buffering again and again), stop, add 500 ms under **Watch → Connection → Delay → Custom** and connect again; on
+> a good line go down instead.
 
 ## 4. Buffer size formula (a must, or high bitrates drop)
 
@@ -216,7 +250,8 @@ bitrate to expect** (100 Mbps by default; larger is safer, it only costs memory)
   - **Router**: HdrCast forwards its current IPv4 port to this computer with UPnP by itself. The lease is 1 hour,
     renewed every 20 minutes while HdrCast is online, live or watching, and the forward is deleted when it stops; if
     HdrCast crashes, the forward runs out by itself within the hour. In the log these are the `[p2p] router: …` lines.
-    UPnP has to be on in the router settings (it is by default on most).
+    UPnP has to be on in the router settings (it is by default on most). Without UPnP: a fixed port forwarded by hand
+    (§1.1 point 3).
   - **Windows Firewall**: click **Allow…** when the **Firewall** line offers it (on the **Share** page, at the top
     while it is missing and under **Viewers** otherwise, and in **Settings → Network**). After the Windows UAC prompt there is an inbound rule "HdrCast": only
     for this exe, only UDP, for every network type (the two rules of 0.2, "HdrCast Sender" and "HdrCast Receiver", can

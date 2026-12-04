@@ -95,7 +95,10 @@ sharer's computer. No relay server, no public IPv4 address, no port forwarding t
 ### Watching
 
 1. **Watch** lists the computers in the group that are online (refreshed every 10 s). Pick where you watch from under
-   **Delay**: Japan 1.5 s, Australia 2 s, China 3.5 s.
+   **Connection → Delay**: Japan 1.5 s, Australia 2 s, China 3.5 s. Or click **Test** next to a computer: it measures the
+   line to it for about half a minute and suggests the shortest delay and player buffer that still get nearly everything
+   through (**Use These Settings** sets them). **Player buffer** and **Resend headroom** are there too, and **Behind
+   live** adds it all up.
 2. A computer marked **LIVE** is broadcasting: click **Watch**. One that is only **Online** starts sharing when you click
    **Connect**, and its owner may have to let you in first (you see **WAITING**).
 3. On an **HDR display**, switch HDR on first (Windows: `Win + Alt + B`). On an SDR display, set **Output** to SDR.
@@ -103,11 +106,15 @@ sharer's computer. No relay server, no public IPv4 address, no port forwarding t
    [If something is wrong](#if-something-is-wrong).
 5. While you watch, a small round button sits on the picture (top right; drag it anywhere and it stays there next time).
    Click it, or press `Ctrl + Alt + O` in the player, for the **overlay**: what arrives (resolution, frame rate, bitrate,
-   ping, loss), the **Delay** (**Apply** connects again with it: the picture stops for a few seconds), the **Decoder** and
-   **Mute** (both at once), **Full Screen** and **Disconnect**. While you control the sharer, its **Display** row picks which
+   ping, loss), the **Delay** (**Apply** connects again with it: the picture stops for a few seconds), the **Bitrate limit**
+   (asks the sharer for less, see below), the **Decoder** and **Mute** (all three at once), **Full Screen** and **Disconnect**. While you control the sharer, its **Display** row picks which
    of the sharer's displays it shares (both need 0.3.9). The button and the overlay only show on the player's window: they
    get out of the way when another window comes in front. The player window has no controls or shortcuts of its own:
    `Ctrl + Alt + Enter` switches full screen, `Esc` leaves it, and closing the window stops watching.
+6. The picture stutters because your connection cannot take the sharer's bitrate? Pick a lower **Bitrate limit** on the
+   **Watch** page or in the overlay (both sides need 0.3.10). The sharer's bitrate stays the most it can be, and one encode
+   serves everyone: whoever asked for the least sets it for all viewers, and the sharer sees who asked. It is kept for
+   that sharer.
 
 The delay is there on purpose: this is a broadcast that rides out a bumpy connection, not a remote desktop. For remote
 control, use the **Fast** preset (see below).
@@ -122,6 +129,8 @@ control, use the **Fast** preset (see below).
 3. Settings can be changed while you share: they apply at once and viewers stay connected. The encoder restarts for about
    a second; with **Keyframe on request** a new bitrate does not even do that. A bitrate higher than a viewer started with
    makes that viewer connect again once (about ten seconds).
+   Viewers may ask for a lower bitrate (0.3.10): the stream then runs at the lowest one asked for, and the bitrate tile
+   says who asked. **Share → Picture → Viewers may lower it** switches that off.
 4. In a voice chat with the group? On Windows, pick it under **Sound → Leave out** (for example `Discord.exe`) so
    your friends do not hear themselves come back through the stream. Needs Windows 10 21H1 or newer; one app at a time.
 5. You do not have to go live at all: see the next section.
@@ -180,8 +189,14 @@ you cannot connect again for a minute).
 
 - On a Mac, `Command` acts as `Ctrl` on a Windows sharer and `Control` as the Windows key (`Command + C` copies), as with
   Parsec's *Swap Command and Ctrl*; `Option` is `Alt` (0.3.9 on both sides; an older sharer takes `Command` as the Windows
-  key). Shortcuts macOS keeps for itself (`Command + Tab`, `Command + Space`, `Control + arrows`) and a key such as
-  `Control` or `Shift` pressed on its own do not reach the sharer.
+  key). From 0.3.12 on both sides, `Command`, `Option` and `Control` also work pressed or held on their own (`Control`
+  opens the Start menu, `Option` held over `Tab` keeps the window switcher open). Shortcuts macOS keeps for itself
+  (`Command + Tab`, `Command + Space`, `Control + arrows`) and `Shift` on its own do not reach the sharer.
+- **Copy on one computer, paste on the other** (0.3.12 on both sides): while you control a computer, text and pictures
+  copied on either one can be pasted on the other (up to 16 MB; files are not carried). What you copy in other programs on
+  your own computer is sent when you go back to the player window; what the sharer had copied before you took control is
+  not. Both computers need **Settings → Share the clipboard during remote control** on (it is by default). macOS may ask
+  whether HdrCast can paste from other apps: allow it, or what you copy on the Mac stays there.
 - To use the other computer, connect in **Control mode** (below): the picture is tens of milliseconds behind instead of
   the seconds of watching. Watching keeps the SRT delay and the player buffer, which is right for watching and feels slow
   for using a computer. There is no relative mouse yet (games that capture the mouse do not work).
@@ -223,7 +238,7 @@ The panel on the Watch page says what happened. The usual ones:
 | Message | What to do |
 |---|---|
 | This PC has no IPv6 internet connection | Turn IPv6 on in your router, or ask your ISP; test-ipv6.com shows the state. If it adds *the host offered no public IPv4 address*, IPv4 was never tried: tell whoever runs the signaling server that its UDP port 18651 is closed. |
-| … the host's PC only takes IPv4 from routers that keep ports … | Your router changes ports and the sharer's side is closed: ask them to click **Allow…** next to Firewall and to check that UPnP is on in their router. Or turn IPv6 on. |
+| … the host's PC only takes IPv4 from routers that keep ports … | Your router changes ports and the sharer's side is closed: ask them to click **Allow…** next to Firewall and to check that UPnP is on in their router (if their router's UPnP does not work: a port forwarded by hand, **Settings → Network → Fixed port**). Or turn IPv6 on. |
 | … although the host takes IPv4 from any port … | Something on your computer grabs UDP: a VPN, proxy or game accelerator (Clash TUN, UU, …). Turn it off, or let HdrCast bypass it. |
 | The host's PC has no IPv6 internet connection | The friend who shares needs IPv6 (same advice, their side). |
 | Neither side has IPv6 … | At least one of you needs IPv6; the rest of the message says why IPv4 did not work. |
@@ -233,7 +248,7 @@ The panel on the Watch page says what happened. The usual ones:
 | Nobody at … answered your request | The sharer was not at their computer to click Allow within 50 seconds. |
 | … is full | The sharer's **Viewers at once** is reached. |
 | The signaling server cannot be reached | Your internet is down, or the signaling server is. People already watching keep watching. |
-| Picture stutters, then recovers every few seconds | Raise the delay (China: try a custom 4000-5000 ms), or ask for a lower bitrate. |
+| Picture stutters, then recovers every few seconds | Raise the delay (China: try a custom 4000-5000 ms; **Test** next to the computer measures what the line needs), or lower the **Bitrate limit** on **Watch** (both sides 0.3.10), or ask for a lower bitrate. |
 | Colours look grey and flat on an HDR display | HDR is off in the system (Windows: `Win + Alt + B`). |
 | mpv says it cannot open `srt://` | Your mpv has no libsrt: on Windows use the zhongfly / shinchiro build (get-tools.cmd does). Homebrew's mpv has none either: on a Mac install `ffmpeg-full` and leave **Settings → Player input** at **Automatic** (or **ffmpeg → HdrCast → mpv**). |
 

@@ -36,11 +36,14 @@ pub struct UiSettings {
     pub language: String,
     /// "auto", "light" or "dark".
     pub theme: String,
+    /// While a viewer controls the host, what is copied on either computer can be pasted on the other (0.3.12 on;
+    /// both have to have it on). See `clipboard_sync.rs`.
+    pub clipboard_sync: bool,
 }
 
 impl Default for UiSettings {
     fn default() -> Self {
-        Self { language: "auto".into(), theme: "auto".into() }
+        Self { language: "auto".into(), theme: "auto".into(), clipboard_sync: true }
     }
 }
 
@@ -111,8 +114,12 @@ pub struct AppState {
     pub share: crate::share::Share,
     pub watch: crate::watch::Watch,
     pub live: crate::live::Live,
+    /// The connection test (docs/design.md §5.1).
+    pub probe: crate::probe::Probe,
     /// The panel over the player while watching.
     pub overlay: crate::overlay::Overlay,
+    /// The clipboard shared while a viewer controls the host, by the host's control hub and the viewer's link.
+    pub clipboard_sync: Arc<crate::clipboard_sync::ClipboardSync>,
 }
 
 impl AppState {
@@ -128,8 +135,13 @@ impl AppState {
         if let Some(e) = error {
             logs.tagged("app", &format!("could not save this computer's device key ({e}): hosts that trust it will not know it after a restart"));
         }
+        let ui = UiSettings::load();
+        let clipboard_sync = {
+            let logs = logs.clone();
+            crate::clipboard_sync::ClipboardSync::start(ui.clipboard_sync, Arc::new(move |line: &str| logs.write(line)))
+        };
         let inner = Inner {
-            ui: UiSettings::load(),
+            ui,
             sender,
             receiver: ReceiverSettings::load(&ReceiverSettings::default_path()),
             group: SharedGroupFile::open_default(),
@@ -153,7 +165,9 @@ impl AppState {
             share: Default::default(),
             watch: Default::default(),
             live: Default::default(),
+            probe: Default::default(),
             overlay: Default::default(),
+            clipboard_sync,
         }
     }
 

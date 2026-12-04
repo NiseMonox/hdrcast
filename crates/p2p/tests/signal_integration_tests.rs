@@ -10,7 +10,7 @@
 
 mod common;
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +23,7 @@ use hdrcast_core::group::keys;
 use hdrcast_core::group::now_ms;
 use hdrcast_core::messages::{self, JoinAnswer, JoinRequest};
 use hdrcast_core::{GroupConfig, Invite, LiveRecord, SignedEnvelope};
+use hdrcast_p2p::echo_protocol;
 use hdrcast_p2p::upnp::PortMappingState;
 use hdrcast_p2p::{
     CancelToken, JoinTicket, LinkAddresses, P2pHost, P2pHostOptions, SideUse, SignalingClient, SignalingError, SwitchableStream, ViewerLink,
@@ -318,6 +319,7 @@ fn the_server_carries_the_remote_control_flag_without_reading_it() {
         device: None,
         keyframes: false,
         low_latency: false,
+        bitrate_kbps: None,
     };
     c.post_join(&host.peer_id, &SignedEnvelope::seal(&keys, messages::KIND_JOIN, &host.group_id, &host.peer_id, &asking.to_payload()), &ct).unwrap();
     let (joins, _) = c.poll_joins(&host.peer_id, 0, 0, &ct).unwrap();
@@ -577,6 +579,119 @@ fn without_a_signaling_server_both_sides_say_so_keep_trying_and_stop_promptly() 
     assert_eq!(host.status(), "Offline");
     host.stop(); // again is nothing
     ts.close();
+}
+
+// ---- a port forwarded by hand (docs/network.md §1.1) ----------------------------------------------------------
+
+/// Stands in for the signaling server's UDP echo on loopback: says every request came from `seen`.
+struct EchoSaying {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl EchoSaying {
+    fn start(seen: SocketAddr) -> EchoSaying {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        // polled, not read with a timeout: on Windows a datagram arriving as a receive timeout expires is lost
+        socket.set_nonblocking(true).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let thread = thread::spawn(move || {
+            let mut buffer = [0u8; 512];
+            while !stopping.load(Ordering::SeqCst) {
+                let Ok((n, from)) = socket.recv_from(&mut buffer) else {
+                    thread::sleep(Duration::from_millis(2));
+                    continue;
+                };
+                let request = &buffer[..n];
+                if request.len() == 8 + echo_protocol::NONCE_LENGTH && request.starts_with(b"HDRCECHO") {
+                    let nonce: [u8; echo_protocol::NONCE_LENGTH] = request[8..].try_into().unwrap();
+                    let _ = socket.send_to(&echo_protocol::build_reply(&nonce, seen), from);
+                }
+            }
+        });
+        EchoSaying { port, stop, thread: Some(thread) }
+    }
+}
+
+impl Drop for EchoSaying {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[test]
+fn a_port_forwarded_by_hand_is_used_without_asking_the_router_and_advertised_on_the_public_address() {
+    let router = FakeRouter::new(); // never the real router
+    let echo = EchoSaying::start("203.0.113.7:40000".parse().unwrap());
+    let port = common::free_udp_port();
+    let firewall_open = Arc::new(AtomicBool::new(true));
+    let log: Log = Arc::new(Mutex::new(Vec::new()));
+    let host_on = |fixed_ipv4_port: u16| {
+        let open = firewall_open.clone();
+        P2pHost::new(
+            P2pHostOptions {
+                group: unreachable_group("小明"), // the echo is asked before the signaling server
+                addresses: Some(loopback_v4()),
+                echo_port: echo.port,
+                router_mapping: Some(router.options()),
+                fixed_ipv4_port,
+                inbound_allowed: Some(Arc::new(move || Some(open.load(Ordering::SeqCst)))),
+                ..P2pHostOptions::default()
+            },
+            Box::new(SwitchableStream::new()),
+            logger(&log),
+        )
+    };
+
+    let host = host_on(port);
+    assert_eq!((host.ipv4_port(), host.forwarded_port()), (None, None));
+    host.start().unwrap();
+    assert_eq!((host.ipv4_port(), host.forwarded_port()), (Some(port), Some(port)));
+    // the router is not asked, and the forward counts as there: only the firewall can still close the port
+    assert!(host.router_mapping().is_none());
+    assert_eq!(host.ipv4_open(), Some(true));
+    firewall_open.store(false, Ordering::SeqCst);
+    assert_eq!(host.ipv4_open(), Some(false));
+    firewall_open.store(true, Ordering::SeqCst);
+    // the echo's mapping, then the public address with the port forwarded by hand
+    let forwarded = format!("203.0.113.7:{port}");
+    assert!(wait_for(|| host.candidates().contains(&forwarded), 10_000), "{:?}\n{}", host.candidates(), dump(&log));
+    assert_eq!(host.candidates(), [format!("127.0.0.1:{port}"), "203.0.113.7:40000".to_string(), forwarded.clone()]);
+    assert_eq!(router.searches(), 0, "{:?}", router.calls());
+    let lines = dump(&log);
+    assert!(lines.contains(&format!("[p2p] fixed port: UDP {port}; the router must forward it to this PC (set up by hand")), "{lines}");
+    assert!(lines.contains(&format!("viewers also get {forwarded}, the port forwarded by hand")), "{lines}");
+    host.stop();
+
+    // taken by another program: any free port, and the router is asked as usual
+    let squatter = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let second = host_on(port);
+    second.start().unwrap();
+    let other = second.ipv4_port().unwrap();
+    assert_ne!(other, port);
+    assert_eq!(second.forwarded_port(), None);
+    assert!(wait_for(|| router.mapping(other).is_some(), 10_000), "{:?}\n{}", router.calls(), dump(&log));
+    assert!(!second.candidates().contains(&forwarded), "{:?}", second.candidates());
+    assert!(dump(&log).contains(&format!("[p2p] fixed port: UDP {port} could not be used (")), "{}", dump(&log));
+    second.stop();
+    assert!(router.mappings().is_empty(), "{:?}", router.mappings());
+    drop(squatter);
+
+    // free again: the next session has it, right after the last one closed
+    let third = host_on(port);
+    third.start().unwrap();
+    assert_eq!(third.forwarded_port(), Some(port));
+    third.stop();
+    let fourth = host_on(port);
+    fourth.start().unwrap();
+    assert_eq!(fourth.forwarded_port(), Some(port), "{}", dump(&log));
+    fourth.stop();
 }
 
 #[test]
@@ -1073,6 +1188,7 @@ fn a_host_lets_signed_viewers_in_when_it_decides_and_they_share_a_private_contro
         device: None,
         keyframes: false,
         low_latency: false,
+        bitrate_kbps: None,
     };
     device::sign_join(&laptop, &Exchange::new(), &impostor.group_id, &host_group.peer_id, &mut forged);
     forged.session_id = keys::new_id();

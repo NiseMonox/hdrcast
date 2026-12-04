@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use crate::inject::{Injector, ScreenRect};
 use crate::keys::{Button, Key, Mods};
-use crate::wire::{Channel, EventKind, GrantState, HostMessage, ViewerMessage};
+use crate::wire::{Channel, EventKind, GrantState, HostMessage, ViewerMessage, RELEASED_UNUSED};
 
 /// The host's standing rule for viewers who ask for control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +30,11 @@ const REPLY_INTERVAL_US: i64 = 10_000;
 /// on a host that is not a Mac it acts as Ctrl, and Control as the Windows key, the way Parsec's "Swap Command and
 /// Ctrl for macOS" has it. A Mac host keeps them as they are.
 const SWAPS_COMMAND_AND_CONTROL: bool = !cfg!(target_os = "macos");
+/// On a PC the Windows key and Alt do something when they go up without another key having gone down meanwhile (the
+/// Start menu, a window's menu bar). One the viewer lets go of for it ([`RELEASED_UNUSED`], or everything let go at
+/// once) is kept from that by a tap of Ctrl while it is still down, as AutoHotkey does. A Mac's modifiers do nothing
+/// on their own.
+const MASKS_LONE_MODIFIERS: bool = !cfg!(target_os = "macos");
 /// Nothing heard from the viewer for this long: let go of everything it was holding down.
 const RELEASE_AFTER_US: i64 = 1_500_000;
 
@@ -47,6 +52,11 @@ pub struct HostControl {
     held_keys: HashSet<u32>,
     held_buttons: HashSet<u32>,
     mods_down: u8,
+    /// Modifier keys the viewer holds down by themselves (it reports its keyboard's, 0.3.12 on), as this computer's
+    /// keys: they stay down between the keys that come with them.
+    mods_held: u8,
+    /// Modifiers in `mods_down` that another key, button or wheel step went down with since they went down.
+    mods_used: u8,
     last_heard_us: i64,
     last_reply_us: i64,
     announce: u8,
@@ -70,6 +80,8 @@ impl HostControl {
             held_keys: HashSet::new(),
             held_buttons: HashSet::new(),
             mods_down: 0,
+            mods_held: 0,
+            mods_used: 0,
             last_heard_us: 0,
             last_reply_us: i64::MIN / 2,
             announce: 0,
@@ -200,12 +212,18 @@ impl HostControl {
             self.applied_seq = seq;
             self.input_events += 1;
             let mods = self.host_mods(event.mods);
+            if let (EventKind::KeyDown | EventKind::KeyUp, Some(bit)) = (event.kind, Mods::of_key_code(event.code)) {
+                let down = event.kind == EventKind::KeyDown;
+                self.modifier_key(self.host_mods(bit), down, event.arg == RELEASED_UNUSED);
+                continue;
+            }
             match event.kind {
                 EventKind::KeyDown => {
                     let Some(key) = Key::from_code(event.code) else { continue };
                     self.sync_mods(mods);
                     self.held_keys.insert(event.code);
                     self.injector.key(key, true);
+                    self.mods_used |= self.mods_down;
                 }
                 EventKind::KeyUp => {
                     let Some(key) = Key::from_code(event.code) else { continue };
@@ -219,6 +237,7 @@ impl HostControl {
                     self.sync_mods(mods);
                     self.held_buttons.insert(event.code);
                     self.injector.button(button, true);
+                    self.mods_used |= self.mods_down;
                 }
                 EventKind::ButtonUp => {
                     let Some(button) = Button::from_code(event.code) else { continue };
@@ -230,12 +249,14 @@ impl HostControl {
                 EventKind::Wheel => {
                     self.sync_mods(mods);
                     self.injector.wheel(event.code as u8, event.arg);
+                    self.mods_used |= self.mods_down;
                     self.release_mods_if_idle();
                 }
                 EventKind::Text => {
                     if let Some(c) = char::from_u32(event.code).filter(|c| !c.is_control()) {
                         self.injector.key(Key::Char(c), true);
                         self.injector.key(Key::Char(c), false);
+                        self.mods_used |= self.mods_down;
                     }
                 }
             }
@@ -259,21 +280,60 @@ impl HostControl {
     }
 
     /// Presses and releases modifier keys until exactly `wanted` are down. mpv reports modifiers only as part of
-    /// another key ("Ctrl+c"), never on their own, so they are held for as long as such a key or button is.
+    /// another key ("Ctrl+c"), never on their own, so they are held for as long as such a key or button is (and
+    /// those the viewer holds by themselves for as long as it does, [`HostControl::release_mods_if_idle`]).
     fn sync_mods(&mut self, wanted: u8) {
         for (bit, _) in Mods::ALL {
             let is = self.mods_down & bit != 0;
             let should = wanted & bit != 0;
             if is != should {
                 self.injector.modifier(bit, should);
+                if should {
+                    self.mods_used &= !bit;
+                }
             }
         }
         self.mods_down = wanted & 0x0f;
     }
 
+    /// When no key or button is down any more, only the modifiers the viewer holds by themselves stay down.
     fn release_mods_if_idle(&mut self) {
         if self.held_keys.is_empty() && self.held_buttons.is_empty() {
-            self.sync_mods(0);
+            self.sync_mods(self.mods_held);
+        }
+    }
+
+    /// A modifier key by itself (`bit` as this computer's key), pressed or let go of on the viewer's keyboard.
+    /// `unused`: the viewer let go of it for its user (its player lost the keyboard).
+    fn modifier_key(&mut self, bit: u8, down: bool, unused: bool) {
+        if down {
+            self.mods_held |= bit;
+        } else {
+            self.mods_held &= !bit;
+        }
+        let is_down = self.mods_down & bit != 0;
+        if down == is_down {
+            return;
+        }
+        if !down && unused {
+            self.mask_lone(bit);
+        }
+        self.injector.modifier(bit, down);
+        if down {
+            self.mods_down |= bit;
+            self.mods_used &= !bit;
+        } else {
+            self.mods_down &= !bit;
+        }
+    }
+
+    /// Keeps the Windows key or Alt (in `bits`, about to go up) from acting on its own ([`MASKS_LONE_MODIFIERS`]),
+    /// unless another key went down with it already (then it does nothing on its own anyway).
+    fn mask_lone(&mut self, bits: u8) {
+        let lone = bits & self.mods_down & !self.mods_used & (Mods::META | Mods::ALT);
+        if MASKS_LONE_MODIFIERS && lone != 0 && self.mods_down & Mods::CTRL == 0 {
+            self.injector.modifier(Mods::CTRL, true);
+            self.injector.modifier(Mods::CTRL, false);
         }
     }
 
@@ -289,6 +349,9 @@ impl HostControl {
                 self.injector.button(button, false);
             }
         }
+        self.mods_held = 0;
+        // nobody let go of these: no Start menu for them
+        self.mask_lone(self.mods_down);
         self.sync_mods(0);
     }
 
@@ -584,6 +647,172 @@ mod tests {
         pc.key_binding("u-", "Meta+e");
         exchange(&mut pc, &mut host, &mut now, 3);
         assert_eq!(rec.take(), ["mod8 down", "e down", "e up", "mod8 up"]);
+    }
+
+    /// A Mac viewer in control, with its keyboard's modifiers seen once (so its readings count) and that over.
+    fn mac_pair() -> (ViewerControl, HostControl, Recorder, i64) {
+        let rec = Recorder::default();
+        let mut host = HostControl::new(&KEY, Grant::Allow, Box::new(rec.clone()));
+        let mut viewer = ViewerControl::new(&KEY, true, 0).with_mac_keyboard(true);
+        let mut now = 0;
+        exchange(&mut viewer, &mut host, &mut now, 3);
+        assert!(viewer.granted());
+        assert!(!viewer.modifiers_live(), "nothing seen yet");
+        // the player gets the keyboard with Shift held (not one of the three): nothing to say
+        keyboard(&mut viewer, &mut host, &mut now, Some(Mods::SHIFT));
+        assert!(!viewer.modifiers_live());
+        assert!(rec.take().is_empty());
+        (viewer, host, rec, now)
+    }
+
+    /// The system's reading of the Mac's modifiers (`None`: another window has the keyboard), then 20 ms of traffic.
+    fn keyboard(viewer: &mut ViewerControl, host: &mut HostControl, now: &mut i64, held: Option<u8>) {
+        *now += 1_000;
+        viewer.modifiers(held, *now);
+        exchange(viewer, host, now, 2);
+    }
+
+    /// What a Mac's Command and Control are on this host (Ctrl is 2, Meta 8: the Windows key, or Command on a Mac).
+    fn command_and_control() -> (u8, u8) {
+        if cfg!(target_os = "macos") {
+            (8, 2)
+        } else {
+            (2, 8)
+        }
+    }
+
+    #[test]
+    fn a_macs_command_option_and_control_reach_the_host_by_themselves_and_stay_held() {
+        let (mut viewer, mut host, rec, mut now) = mac_pair();
+        let (command, control) = command_and_control();
+        // Control alone: the Windows key alone (the Start menu); mpv never reports it
+        keyboard(&mut viewer, &mut host, &mut now, Some(Mods::CTRL));
+        assert!(viewer.modifiers_live());
+        keyboard(&mut viewer, &mut host, &mut now, Some(0));
+        assert_eq!(rec.take(), [format!("mod{control} down"), format!("mod{control} up")]);
+
+        // Option held over two Tabs: Alt stays down between them, so Alt+Tab's switcher stays open
+        keyboard(&mut viewer, &mut host, &mut now, Some(Mods::ALT));
+        for _ in 0..2 {
+            viewer.key_binding("d-", "Alt+TAB");
+            viewer.key_binding("u-", "Alt+TAB");
+            exchange(&mut viewer, &mut host, &mut now, 1);
+        }
+        keyboard(&mut viewer, &mut host, &mut now, Some(0));
+        assert_eq!(rec.take(), ["mod4 down", "Tab down", "Tab up", "Tab down", "Tab up", "mod4 up"]);
+
+        // Command held over two keys: Ctrl on a PC, down until Command goes up
+        keyboard(&mut viewer, &mut host, &mut now, Some(Mods::META));
+        for name in ["Meta+c", "Meta+v"] {
+            viewer.key_binding("d-", name);
+            viewer.key_binding("u-", name);
+        }
+        exchange(&mut viewer, &mut host, &mut now, 2);
+        keyboard(&mut viewer, &mut host, &mut now, Some(0));
+        assert_eq!(
+            rec.take(),
+            [format!("mod{command} down"), "c down".into(), "c up".into(), "v down".into(), "v up".into(), format!("mod{command} up")]
+        );
+        assert!(!host.granted() || host.mods_down == 0);
+    }
+
+    #[test]
+    fn a_key_quicker_than_the_systems_reading_of_its_modifier_is_neither_doubled_nor_late() {
+        let (mut viewer, mut host, rec, mut now) = mac_pair();
+        let (command, control) = command_and_control();
+        keyboard(&mut viewer, &mut host, &mut now, Some(Mods::META));
+        keyboard(&mut viewer, &mut host, &mut now, Some(0));
+        rec.take();
+
+        // Control and k at once: mpv's key arrives while the reading does not show Control yet
+        viewer.key_binding("d-", "Ctrl+k");
+        viewer.key_binding("u-", "Ctrl+k");
+        keyboard(&mut viewer, &mut host, &mut now, Some(0));
+        keyboard(&mut viewer, &mut host, &mut now, Some(Mods::CTRL));
+        keyboard(&mut viewer, &mut host, &mut now, Some(0));
+        assert_eq!(rec.take(), [format!("mod{control} down"), "k down".into(), "k up".into(), format!("mod{control} up")]);
+
+        // Command let go and v pressed at once: the reading still shows Command when mpv's v arrives
+        keyboard(&mut viewer, &mut host, &mut now, Some(Mods::META));
+        viewer.key_binding("d-", "Meta+c");
+        viewer.key_binding("u-", "Meta+c");
+        viewer.key_binding("d-", "v");
+        viewer.key_binding("u-", "v");
+        keyboard(&mut viewer, &mut host, &mut now, Some(Mods::META));
+        keyboard(&mut viewer, &mut host, &mut now, Some(0));
+        keyboard(&mut viewer, &mut host, &mut now, Some(0));
+        assert_eq!(
+            rec.take(),
+            [format!("mod{command} down"), "c down".into(), "c up".into(), format!("mod{command} up"), "v down".into(), "v up".into()],
+            "v must not become a paste"
+        );
+    }
+
+    #[test]
+    fn modifiers_the_player_did_not_see_go_down_are_not_the_viewers() {
+        let (mut viewer, mut host, rec, mut now) = mac_pair();
+        let (_, control) = command_and_control();
+        keyboard(&mut viewer, &mut host, &mut now, Some(Mods::META));
+        keyboard(&mut viewer, &mut host, &mut now, Some(0));
+        rec.take();
+
+        // the keyboard goes elsewhere and comes back with Control held (a Control+arrow from another Space)
+        keyboard(&mut viewer, &mut host, &mut now, None);
+        keyboard(&mut viewer, &mut host, &mut now, Some(Mods::CTRL));
+        keyboard(&mut viewer, &mut host, &mut now, Some(0));
+        assert!(rec.take().is_empty(), "no Start menu for a key pressed for another window");
+        // pressed again in the player: the viewer's
+        keyboard(&mut viewer, &mut host, &mut now, Some(Mods::CTRL));
+        keyboard(&mut viewer, &mut host, &mut now, Some(0));
+        assert_eq!(rec.take(), [format!("mod{control} down"), format!("mod{control} up")]);
+    }
+
+    #[test]
+    fn a_modifier_let_go_of_for_the_viewer_does_not_act_on_its_own() {
+        let (mut viewer, mut host, rec, mut now) = mac_pair();
+        let (_, control) = command_and_control();
+        // Control held, then the player loses the keyboard (the user went to another window)
+        keyboard(&mut viewer, &mut host, &mut now, Some(Mods::CTRL));
+        keyboard(&mut viewer, &mut host, &mut now, None);
+        if cfg!(target_os = "macos") {
+            assert_eq!(rec.take(), ["mod2 down", "mod2 up"], "a Mac's Control does nothing alone");
+        } else {
+            // a tap of Ctrl while the Windows key is down keeps the Start menu shut
+            assert_eq!(rec.take(), [format!("mod{control} down"), "mod2 down".into(), "mod2 up".into(), format!("mod{control} up")]);
+        }
+
+        // back in the player, Option used with a key first: nothing to keep shut
+        keyboard(&mut viewer, &mut host, &mut now, Some(0));
+        keyboard(&mut viewer, &mut host, &mut now, Some(Mods::ALT));
+        viewer.key_binding("d-", "Alt+TAB");
+        viewer.key_binding("u-", "Alt+TAB");
+        exchange(&mut viewer, &mut host, &mut now, 1);
+        keyboard(&mut viewer, &mut host, &mut now, None);
+        assert_eq!(rec.take(), ["mod4 down", "Tab down", "Tab up", "mod4 up"]);
+
+        // the viewer goes silent while holding Control: let go, without a Start menu either
+        keyboard(&mut viewer, &mut host, &mut now, Some(0));
+        keyboard(&mut viewer, &mut host, &mut now, Some(Mods::CTRL));
+        assert_eq!(rec.take(), [format!("mod{control} down")]);
+        now += 2_000_000;
+        host.tick(now);
+        if cfg!(target_os = "macos") {
+            assert_eq!(rec.take(), ["mod2 up"]);
+        } else {
+            assert_eq!(rec.take(), ["mod2 down", "mod2 up", "mod8 up"]);
+        }
+    }
+
+    #[test]
+    fn a_pc_viewers_keys_are_as_they_were() {
+        // a viewer that never reports its modifiers (a PC, or a Mac whose system does not say): only with keys
+        let (mut viewer, mut host, rec) = pair(Grant::Allow);
+        let mut now = 0;
+        exchange(&mut viewer, &mut host, &mut now, 3);
+        viewer.key_binding("d-", "Alt+TAB");
+        viewer.key_binding("u-", "Alt+TAB");
+        exchange(&mut viewer, &mut host, &mut now, 2);
+        assert_eq!(rec.take(), ["mod4 down", "Tab down", "Tab up", "mod4 up"]);
     }
 
     #[test]

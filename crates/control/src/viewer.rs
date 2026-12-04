@@ -2,8 +2,8 @@
 
 use std::collections::VecDeque;
 
-use crate::keys::{parse_mpv_key, Input};
-use crate::wire::{Channel, Event, EventKind, GrantState, HostMessage, ViewerMessage, MAX_EVENTS_PER_PACKET};
+use crate::keys::{parse_mpv_key, Input, Mods};
+use crate::wire::{Channel, Event, EventKind, GrantState, HostMessage, ViewerMessage, MAX_EVENTS_PER_PACKET, RELEASED_UNUSED};
 
 /// Pointer moves are sent at most this often (125 Hz); the newest position wins.
 const MOVE_INTERVAL_US: i64 = 8_000;
@@ -15,6 +15,11 @@ const HEARTBEAT_US: i64 = 500_000;
 const UNSUPPORTED_AFTER_US: i64 = 5_000_000;
 /// Events kept while waiting for acknowledgement; beyond this the oldest are dropped and the host resynchronises.
 const MAX_PENDING: usize = 256;
+/// The modifier keys reported by themselves ([`ViewerControl::modifiers`]). Shift is left to the keys: mpv folds it
+/// into the character it reports ("A", not "Shift+a"), so a key could never say whether it was still held.
+const OWN_MODIFIERS: [u8; 3] = [Mods::CTRL, Mods::ALT, Mods::META];
+/// After a key showed a modifier going down or up, the system's own reading of it may lag behind for this long.
+const MODIFIER_GRACE_US: i64 = 30_000;
 
 /// What to show the viewer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +50,19 @@ pub struct ViewerControl {
     pending: VecDeque<(u32, Event)>,
     started_us: i64,
     last_send_us: i64,
+    /// The latest time any call was given: what a key from mpv is stamped with.
+    now_us: i64,
+    /// The keyboard's own modifier keys are reported ([`ViewerControl::modifiers`]): the system has been seen to show
+    /// one held down, so its readings can be trusted.
+    modifiers_live: bool,
+    /// Modifier keys the host was told are held down (by themselves or by a key that came with them).
+    modifiers_held: u8,
+    /// Modifiers that were already down when the player got the keyboard: not reported until they are let go.
+    modifiers_ignored: u8,
+    /// The player has the keyboard (as of the last [`ViewerControl::modifiers`]).
+    keyboard: bool,
+    /// When a key from mpv last changed a modifier in `modifiers_held` (by its bit's position).
+    modifier_set_by_key: [Option<i64>; 4],
 }
 
 impl ViewerControl {
@@ -63,6 +81,12 @@ impl ViewerControl {
             pending: VecDeque::new(),
             started_us: now_us,
             last_send_us: i64::MIN / 2,
+            now_us,
+            modifiers_live: false,
+            modifiers_held: 0,
+            modifiers_ignored: 0,
+            keyboard: false,
+            modifier_set_by_key: [None; 4],
         }
     }
 
@@ -104,6 +128,7 @@ impl ViewerControl {
         self.wants = wants;
         if !wants {
             self.pending.clear();
+            self.forget_modifiers();
         }
         self.dirty = true;
     }
@@ -135,6 +160,11 @@ impl ViewerControl {
         }
         let Some((mods, input)) = parse_mpv_key(key_name) else { return };
         let phase = state.as_bytes().first().copied().unwrap_or(b'p');
+        // What goes down (or turns the wheel) comes with the modifiers held at that moment; an up or a repeat only
+        // says again what its down said.
+        if matches!(phase, b'd' | b'p') {
+            self.modifiers_from_key(mods.0);
+        }
         match input {
             Input::Wheel { axis, direction } => {
                 let arg = (f64::from(direction) * 120.0 * scale).round() as i16; // `as` saturates
@@ -163,6 +193,103 @@ impl ViewerControl {
         }
     }
 
+    /// The keyboard's Command, Option and Control keys as the system has them now ([`Mods`] bits: Meta, Alt, Ctrl;
+    /// Shift is left to the keys), while the player has the keyboard; `None` while another window has it. Call every
+    /// few milliseconds while watching. mpv reports a modifier only together with another key ("Meta+c"), so on its
+    /// own the host never heard of one; with this the host holds each for as long as it is held, and a press on its
+    /// own reaches it too (Control alone opens the Start menu of a PC, Option held over several Tabs keeps Alt+Tab's
+    /// switcher open). Nothing is reported until the system has shown one held down: where it never says (no
+    /// permission), keys stay as they were.
+    pub fn modifiers(&mut self, held: Option<u8>, now_us: i64) {
+        self.now_us = now_us;
+        if !self.granted() {
+            // the host lets go of everything by itself when control ends
+            self.forget_modifiers();
+            return;
+        }
+        let Some(held) = held else {
+            // the keyboard went to another window: the host lets go, without the press counting on its own
+            if self.keyboard {
+                self.keyboard = false;
+                for bit in OWN_MODIFIERS {
+                    if self.modifiers_held & bit != 0 {
+                        self.push_modifier(bit, false, true);
+                    }
+                }
+            }
+            return;
+        };
+        let held = held & (Mods::CTRL | Mods::ALT | Mods::META);
+        if !self.keyboard {
+            self.keyboard = true;
+            // already down when the keyboard came (a Command+Tab back, a Control+arrow from another Space): those
+            // belong to whatever happened elsewhere, and count again from their next press
+            self.modifiers_ignored = held;
+        }
+        self.modifiers_ignored &= held;
+        if held != 0 {
+            self.modifiers_live = true;
+        }
+        if !self.modifiers_live {
+            return;
+        }
+        let wanted = held & !self.modifiers_ignored;
+        for bit in OWN_MODIFIERS {
+            let slot = bit.trailing_zeros() as usize;
+            let want = wanted & bit != 0;
+            if want == (self.modifiers_held & bit != 0) {
+                self.modifier_set_by_key[slot] = None;
+                continue;
+            }
+            // a key from mpv said otherwise a moment ago: the system's reading may not have caught up yet
+            if self.modifier_set_by_key[slot].is_some_and(|at| now_us - at < MODIFIER_GRACE_US) {
+                continue;
+            }
+            self.modifier_set_by_key[slot] = None;
+            self.push_modifier(bit, want, false);
+        }
+    }
+
+    /// The keyboard's own modifiers are being reported ([`ViewerControl::modifiers`]).
+    pub fn modifiers_live(&self) -> bool {
+        self.modifiers_live
+    }
+
+    /// A key from mpv went down with `mods` held: the host hears of a modifier the system's reading has not shown
+    /// yet (or still shows after it was let go) before that key, so the two never disagree on the host.
+    fn modifiers_from_key(&mut self, mods: u8) {
+        if !self.modifiers_live {
+            return;
+        }
+        // used now, so no longer one that was already down when the keyboard came
+        self.modifiers_ignored &= !mods;
+        for bit in OWN_MODIFIERS {
+            let want = mods & bit != 0;
+            if want != (self.modifiers_held & bit != 0) {
+                self.push_modifier(bit, want, false);
+                self.modifier_set_by_key[bit.trailing_zeros() as usize] = Some(self.now_us);
+            }
+        }
+    }
+
+    fn push_modifier(&mut self, bit: u8, down: bool, unused: bool) {
+        if down {
+            self.modifiers_held |= bit;
+        } else {
+            self.modifiers_held &= !bit;
+        }
+        let kind = if down { EventKind::KeyDown } else { EventKind::KeyUp };
+        let arg = if unused { RELEASED_UNUSED } else { 0 };
+        self.push(Event { kind, mods: self.modifiers_held, code: Mods::key_code(bit), arg });
+    }
+
+    /// Control ended (the host lets go of everything by itself): the next time, modifiers held then are not ours.
+    fn forget_modifiers(&mut self) {
+        self.modifiers_held = 0;
+        self.keyboard = false;
+        self.modifier_set_by_key = [None; 4];
+    }
+
     fn push(&mut self, event: Event) {
         if self.pending.len() >= MAX_PENDING {
             self.pending.pop_front();
@@ -183,11 +310,13 @@ impl ViewerControl {
         }
         if was_granted && !self.granted() {
             self.pending.clear();
+            self.forget_modifiers();
         }
     }
 
     /// The datagram to send now, if one is due. Call every few milliseconds.
     pub fn poll(&mut self, now_us: i64) -> Option<Vec<u8>> {
+        self.now_us = now_us;
         let since = now_us - self.last_send_us;
         let due = (self.dirty && since >= MOVE_INTERVAL_US)
             || (!self.pending.is_empty() && since >= RESEND_INTERVAL_US)

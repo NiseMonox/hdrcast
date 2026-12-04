@@ -262,6 +262,7 @@ fn hdr10_hevc_reaches_several_viewers_through_punched_links() {
             &LinkAddresses {
                 ipv6: Some(Ipv6Addr::LOCALHOST),
                 ipv4_bind: Some(Ipv4Addr::LOCALHOST),
+                ipv4_port: 0,
                 ipv4_advertise: None,
                 filter_v6: Some(StatefulFirewall::new()),
                 filter_v4: Some(StatefulFirewall::new()),

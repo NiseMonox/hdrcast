@@ -3,7 +3,8 @@
 //! nothing a viewer held down stays down when they vanish. Every viewer's pointer is confined to the display that
 //! is shared, which each stream names when it starts and which is looked up again every second, because it moves
 //! when its resolution or the arrangement of the displays changes. A viewer who controls this computer is also told
-//! which displays it has, and may pick the one that is shared (docs/design.md §9.2).
+//! which displays it has, and may pick the one that is shared (docs/design.md §9.2), and the clipboard is shared with
+//! whoever controls this computer (§9.3).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,9 +12,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use hdrcast_control::clipboard as clips;
 use hdrcast_control::displays::{self, Display, HostDisplays};
 use hdrcast_control::inject::{self, ScreenRect};
 use hdrcast_control::{Button, Grant, HostControl, Injector, Key, Mods, SystemInjector};
+
+use crate::clipboard_sync::{ClipLink, ClipboardSync};
 
 type LogFn = Arc<dyn Fn(&str) + Send + Sync>;
 /// Sends a side-channel datagram to a viewer's session.
@@ -109,6 +113,8 @@ struct Entry {
     granted: bool,
     /// The first pointer move or key of this viewer has been seen (and said so in the log).
     input_seen: bool,
+    /// The clipboard, shared while this viewer controls (None where the app does not share it).
+    clip: Option<ClipLink>,
 }
 
 struct Inner {
@@ -157,17 +163,25 @@ pub struct ControlHub {
     find_display: FindDisplay,
     /// Where the displays come from and who shares the one a viewer picks ([`ControlHub::on_display_picks`]).
     display_picks: Mutex<Option<(ListDisplays, ShareDisplay)>>,
+    clipboard: Option<Arc<ClipboardSync>>,
     started: Instant,
     stopped: AtomicBool,
 }
 
 impl ControlHub {
-    pub fn start(send: SendFn, log: LogFn) -> Arc<Self> {
+    /// `clipboard`: the app's, shared with each viewer while it controls.
+    pub fn start(send: SendFn, log: LogFn, clipboard: Option<Arc<ClipboardSync>>) -> Arc<Self> {
         let find: FindDisplay = Arc::new(inject::display_rect);
-        Self::start_with(send, log, std::env::var_os(DRY_RUN_ENV).is_some(), find)
+        Self::start_with(send, log, std::env::var_os(DRY_RUN_ENV).is_some(), find, clipboard)
     }
 
-    fn start_with(send: SendFn, log: LogFn, dry_run: bool, find_display: FindDisplay) -> Arc<Self> {
+    fn start_with(
+        send: SendFn,
+        log: LogFn,
+        dry_run: bool,
+        find_display: FindDisplay,
+        clipboard: Option<Arc<ClipboardSync>>,
+    ) -> Arc<Self> {
         let hub = Arc::new(Self {
             inner: Mutex::new(Inner {
                 sessions: HashMap::new(),
@@ -182,6 +196,7 @@ impl ControlHub {
             dry_run,
             find_display,
             display_picks: Mutex::new(None),
+            clipboard,
             started: Instant::now(),
             stopped: AtomicBool::new(false),
         });
@@ -316,6 +331,7 @@ impl ControlHub {
             requested: false,
             granted: false,
             input_seen: false,
+            clip: self.clipboard.as_ref().map(|sync| ClipLink::host(sync, key, name)),
         };
         inner.sessions.insert(sid.to_string(), entry);
     }
@@ -330,6 +346,16 @@ impl ControlHub {
             return;
         }
         let now = self.now_us();
+        if clips::is_clipboard_datagram(payload) {
+            let mut notes = Vec::new();
+            if let Some(clip) = self.inner.lock().unwrap().sessions.get_mut(sid).and_then(|e| e.clip.as_mut()) {
+                clip.on_datagram(payload, now, &mut notes);
+            }
+            for line in notes {
+                (self.log)(&line);
+            }
+            return;
+        }
         let mut notes = Vec::new();
         let reply = {
             let mut inner = self.inner.lock().unwrap();
@@ -385,6 +411,11 @@ impl ControlHub {
             for (sid, entry) in inner.sessions.iter_mut() {
                 if let Some(datagram) = entry.control.tick(now) {
                     out.push((sid.clone(), datagram));
+                }
+                // the clipboard, with whoever controls this computer
+                if let Some(clip) = entry.clip.as_mut() {
+                    let granted = entry.control.granted();
+                    out.extend(clip.poll(granted, true, now, &mut notes).into_iter().map(|d| (sid.clone(), d)));
                 }
                 // the displays, to whoever controls this computer
                 if entry.control.granted() && !listed.is_empty() {
@@ -496,7 +527,7 @@ mod tests {
                 true
             });
             let find: FindDisplay = Arc::new(move |name: &str| known.lock().unwrap().get(name).copied());
-            let hub = ControlHub::start_with(send, log, true, find);
+            let hub = ControlHub::start_with(send, log, true, find, None);
             Rig { hub, displays, lines, outbox, viewer: ViewerControl::new(&KEY, true, 0), lists: Vec::new(), now: 0 }
         }
 

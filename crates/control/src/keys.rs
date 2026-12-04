@@ -14,7 +14,23 @@ impl Mods {
     pub fn has(self, bit: u8) -> bool {
         self.0 & bit != 0
     }
+
+    /// The wire code of the modifier key `bit` itself (one of the constants), for a key-down or key-up of that key
+    /// alone (0.3.12 on): what a viewer that can see its keyboard's modifiers reports (a Mac's, docs/design.md §9).
+    /// The codes sit above the named keys, so a host before 0.3.12 finds no key for them and skips the event.
+    pub fn key_code(bit: u8) -> u32 {
+        MODIFIER_BASE + u32::from(bit)
+    }
+
+    /// The modifier a wire code stands for, when it is the code of a modifier key.
+    pub fn of_key_code(code: u32) -> Option<u8> {
+        let bit = code.checked_sub(MODIFIER_BASE)?;
+        Self::ALL.iter().map(|(b, _)| *b).find(|b| u32::from(*b) == bit)
+    }
 }
+
+/// Where the modifier keys' own codes start ([`Mods::key_code`]): well above the named keys.
+const MODIFIER_BASE: u32 = 0x0012_0000;
 
 macro_rules! named_keys {
     ($($variant:ident = $name:literal),* $(,)?) => {
@@ -259,6 +275,19 @@ mod tests {
         assert_eq!(Key::from_code(0x0011_0000 + 200), None);
         assert_eq!(Key::from_code(0xD800), None, "not a Unicode scalar");
         assert_eq!(Key::from_code(7), None, "control characters are not keys");
+    }
+
+    #[test]
+    fn modifier_keys_have_codes_of_their_own_that_older_hosts_skip() {
+        for (bit, _) in Mods::ALL {
+            let code = Mods::key_code(bit);
+            assert_eq!(Mods::of_key_code(code), Some(bit));
+            // what a host before 0.3.12 does with it: no key, so the event is skipped
+            assert_eq!(Key::from_code(code), None);
+        }
+        assert_eq!(Mods::of_key_code(Mods::key_code(3)), None, "two modifiers are not one key");
+        assert_eq!(Mods::of_key_code(Key::Char('a').code()), None);
+        assert_eq!(Mods::of_key_code(Key::Named(NamedKey::F1).code()), None);
     }
 
     #[test]

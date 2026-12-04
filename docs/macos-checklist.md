@@ -448,9 +448,35 @@ Mac 这边的做法见 design §3.3 的 macOS 一条和 §9、§9.2；全部只�
       Windows 的 `Ctrl` 组合生效；`Control+D` 显示桌面、`Control+E` 打开资源管理器、`Control+R` 打开运行（Win 键组合）；`Option+Tab` 切回上一个窗口（`Alt+Tab`）。
       `Command+Q`、`Command+W`、`Command+H`、`Command+M` 都发给主播（mpv 不会退出、关闭、隐藏或最小化，`--macos-menu-shortcuts=no`）。
       不这样 → 主播日志里看这位观众的输入到了没有（`[control] … input is arriving`），把现象发回来。已知到不了的：`Command+Tab`、`Command+空格`、
-      `Control+方向键`（macOS 自己用），单独按 `Control`（开始菜单）或 `Shift`（切中英文）。
+      `Control+方向键`（macOS 自己用），单独按 `Shift`（切中英文）。单独按 `Control`（开始菜单）0.3.12 起能到，见第 19 步。
 - [ ] **断开连接**：面板最下面的 **断开连接**：mpv 和悬浮窗一起关掉，观看页回到"未在观看"，日志 `[app] stopped watching`。
 - [ ] **切换显示器**（主播有两块以上的屏）：控制着主播时，面板里有 **显示器** 一栏，每块屏一个按钮（名字、分辨率），正在分享的那块高亮。点另一块：
       显示"正在切换…"，一两秒后画面换成那块屏，高亮跟过去；指针落点跟着换（指四个角对得上）。主播日志
       `[control] <Mac 的名字> switched the shared display to <名字> (宽x高)`，主播开播页的显示器选择也变了。点 **只看不控** 后这一栏消失。
       0.3.8 的主播：没有这一栏（正常）。
+
+## 19. Mac 的修饰键单独按、剪贴板（0.3.12；Mac 当观众，主播是 Windows，两边都要 0.3.12）
+
+做法见 design §9（"Mac 观众的修饰键本身"）和 §9.3；全部只做过类型检查，下面每一项都是第一次在真机上跑。
+
+- [ ] **修饰键单独按**（控制着主播，主播开着记事本）：第一次按下任何一个修饰键后，Mac 的日志有
+      `[control] this Mac's Command, Option and Control keys reach the host by themselves too`。
+      单按、松开 `Control`：主播的开始菜单打开（再按一次关上）。按住 `Option` 连按 `Tab`：Alt+Tab 的切换界面一直开着，松开 `Option` 才切过去。
+      按住 `Command` 单击资源管理器里的几个文件：多选（Ctrl+单击）。
+      不这样 → 看 Mac 的日志：若是 `[control] macOS does not say which of Command, Option and Control are held…`，说明读不到修饰键的状态，
+      把 macOS 版本和"系统设置 → 隐私与安全性"里"输入监控""辅助功能"两页的截图发回来。
+- [ ] **不留按住的键**：`Command+Tab` 切到别的程序再切回 mpv：主播的 Ctrl 没卡住（按 `A` 打出 a，不是全选）。
+      按住 `Option` 用鼠标点 HdrCast 的主窗口，再松开：主播前台窗口的菜单栏没有被激活。
+      有两个以上的桌面（Space）时：按住 `Control` 按 `→` 切到另一个桌面，再松开：主播不弹开始菜单；切回来按 `E` 打出 e（Win 键没卡住）。
+- [ ] **回来时已按着的不算**：在另一个桌面按住 `Control` 按 `←` 回到 mpv 所在的桌面，再松开：主播不弹开始菜单。之后再单按 `Control`：弹出（照常）。
+- [ ] 右 `Option`：单独按、松开时主播没有 Alt 的反应（菜单栏不被激活）；左 `Option` 照上面。
+- [ ] **剪贴板，主播 → Mac**：两边 **设置 → 通用 → 远程控制时共享剪贴板** 都开着（默认）。控制着主播时在主播的记事本里复制一段文字（带中文和 emoji）：
+      Mac 上在任何程序里 `Command+V` 粘贴出一模一样的。日志：主播 `[clipboard] shared with <Mac 的名字>`、`[clipboard] text (N bytes) to <Mac 的名字>`，
+      Mac `[clipboard] shared with the host`、`[clipboard] text (N bytes) from the host`。日志里没有复制的内容本身。
+      主播上 `Win+Shift+S` 截一块屏：Mac 上"预览 → 文件 → 从剪贴板新建"出来同样的图（大小、颜色对）。
+- [ ] **Mac → 主播**：Mac 上在别的程序里复制一段文字：这时 Mac 日志还没有 `to the host`；点回 mpv 后才有，主播记事本里粘贴得出来。
+      Mac 上 `Command+Control+Shift+4` 截一块屏到剪贴板，点回 mpv：主播的画图里 `Command+V` 粘贴得出来。
+      macOS 若弹框问 HdrCast 能不能粘贴别的 App 的内容：截图发回来，点允许后再试；点不允许时 Mac 日志应有 `[clipboard] what was copied on this computer is not shared: …`（发回来）。
+- [ ] **不该传的不传**：控制开始前主播剪贴板里已有的，Mac 上粘贴不出来。点 **只看不控** 后两边复制的都不再传。任一边关掉设置：不传，另一边日志
+      `[clipboard] not shared: … has it switched off`。复制文件：不传，对方的剪贴板不变。
+- [ ] **旧版本**：主播是 0.3.11 时控制照常，Mac 日志 5 s 后 `[clipboard] not shared: the host runs a version without it`，修饰键单独按没反应（和以前一样）。

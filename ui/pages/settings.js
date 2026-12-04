@@ -89,6 +89,29 @@ function AdminInputRow({ helper }) {
   return html`<${Row} name=${t('settings.adminInput')} tile="cursor" hint=${adminInputHint(helper, waiting)}>${control}<//>`;
 }
 
+/** The port a fixed port starts at when switched on: next to the signaling server's echo (18651), outside Windows' dynamic range. */
+const FIXED_PORT_DEFAULT = 18652;
+
+function fixedPortHint(port, view) {
+  const lan = view?.lanIpv4 || t('settings.fixedPortThisPc');
+  if (view?.pending) return port ? t('settings.fixedPortPending', { port }) : t('settings.fixedPortPendingOff');
+  if (!port) return t('settings.fixedPortOff');
+  if (view?.taken) return t('settings.fixedPortTaken', { port, actual: view.ipv4Port });
+  if (view?.inUse) return t('settings.fixedPortInUse', { port, lan });
+  return t('settings.fixedPortOn', { port, lan });
+}
+
+/** A UDP port forwarded to this computer by hand, for routers whose UPnP does not work (docs/network.md §1.1). */
+function FixedPortRow({ port, view }) {
+  const [last, setLast] = useState(port || FIXED_PORT_DEFAULT);
+  const set = (fixedPort) => editSettings('sender', { fixedPort });
+  return html`<${Row} name=${t('settings.fixedPort')} hint=${fixedPortHint(port, view)}>
+    ${port > 0 && html`<span class="unit">UDP</span>
+      <${NumberField} value=${port} min=${1024} max=${65535} width=${72} onChange=${(v) => { setLast(v); set(v); }} />`}
+    <${Switch} on=${port > 0} onChange=${(on) => set(on ? last : 0)} />
+  <//>`;
+}
+
 export function SettingsPage() {
   const s = useStore();
   const { ui, sender, receiver } = s.settings;
@@ -119,6 +142,9 @@ export function SettingsPage() {
         <${Switch} on=${s.autostart.on} onChange=${setAutostart} />
       <//>`}
       ${s.inputHelper?.supported && html`<${AdminInputRow} helper=${s.inputHelper} />`}
+      <${Row} name=${t('settings.clipboardSync')} tile="clipboard" hint=${t(mac ? 'settings.clipboardSyncHintMac' : 'settings.clipboardSyncHint')}>
+        <${Switch} on=${ui.clipboardSync} onChange=${(v) => editSettings('ui', { clipboardSync: v })} />
+      <//>
     <//>
 
     <${Section} title=${t('settings.group')} note=${t('settings.groupNote')}>
@@ -164,10 +190,6 @@ export function SettingsPage() {
         <${Select} value=${receiver.hwDec} onChange=${(v) => setR({ hwDec: v })}
           options=${s.init.hwDecModes.map((m) => ({ value: m.id, label: m.name }))} />
       <//>
-      <${Row} name=${t('settings.buffer')} hint=${t('settings.bufferHint')} disabled=${watching}>
-        <${NumberField} value=${receiver.bufferSeconds} min=${0.2} max=${30} step=${0.1} onChange=${(v) => setR({ bufferSeconds: v })} />
-        <span class="unit">${t('unit.s')}</span>
-      <//>
       <${Row} name=${t('settings.expectedBitrate')} hint=${t('settings.expectedBitrateHint')} disabled=${watching}>
         <${NumberField} value=${receiver.expectedBitrateMbps} min=${1} max=${1000} onChange=${(v) => setR({ expectedBitrateMbps: v })} />
         <span class="unit">Mbps</span>
@@ -192,9 +214,11 @@ export function SettingsPage() {
       <//>
     <//>
 
-    ${s.firewall?.applicable && html`<${Section} title=${t('settings.network')} note=${t('firewall.note')}>
-      <${FirewallRow} firewall=${s.firewall} />
-    <//>`}
+    <${Section} title=${t('settings.network')}
+      note=${s.firewall?.applicable ? t(sender.fixedPort ? 'firewall.noteFixed' : 'firewall.note') : null}>
+      ${s.firewall?.applicable && html`<${FirewallRow} firewall=${s.firewall} />`}
+      <${FixedPortRow} port=${sender.fixedPort} view=${s.status.share?.fixedPort} />
+    <//>
 
     <${Section} title=${t('settings.about')}>
       <${Row} name="HdrCast" hint=${t('settings.aboutHint')}>

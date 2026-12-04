@@ -4,19 +4,24 @@
 //! While the host allows control, an input section is switched on in mpv that sends every key to this IPC
 //! client instead of acting on it (see `hdrcast_control::keys`); Ctrl+Alt+Enter stays with the player and
 //! toggles full screen. On a Mac the host is told that the keys come from a Mac's keyboard (Command where a PC
-//! has Ctrl). While this viewer controls the host, the host also says which displays it has, and the panel over
-//! the player can have it share another one (`hdrcast_control::displays`).
+//! has Ctrl), and as mpv reports Command, Option and Control only together with another key, the system's own
+//! reading of them is sent too while the player has the keyboard (held by themselves, pressed alone). While this
+//! viewer controls the host, the host also says which displays it has, and the panel over the player can have it
+//! share another one (`hdrcast_control::displays`); and the clipboard is shared with the host (`clipboard_sync.rs`),
+//! this computer's being read only while the player has the keyboard.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use hdrcast_control::clipboard as clips;
 use hdrcast_control::displays::{self, ViewerDisplays};
-use hdrcast_control::{keys, ControlState, ViewerControl};
+use hdrcast_control::{keys, ControlState, Mods, ViewerControl};
 use hdrcast_media::receiver::mpv_ipc::{observed, MpvIpcMessage, MpvIpcMessageKind};
 use serde_json::{json, Value};
 
+use crate::clipboard_sync::{ClipLink, ClipboardSync};
 use crate::mpv_ipc::MpvIpcClient;
 
 type LogFn = Arc<dyn Fn(&str) + Send + Sync>;
@@ -38,6 +43,8 @@ struct Inner {
     control: Option<ViewerControl>,
     /// The host's displays, heard while this viewer controls it.
     displays: Option<ViewerDisplays>,
+    /// The clipboard, shared with the host while this viewer controls it.
+    clip: Option<ClipLink>,
     /// The user gave control back ("Just Watch"): not taken again by itself until they ask for it.
     released: bool,
     sid: String,
@@ -49,23 +56,40 @@ struct Inner {
     osd: Osd,
     /// The pointer as mpv last reported it, and whether it is over the window (see the `mouse-pos` handling).
     mouse: (f64, f64, bool),
+    /// The player's window has the keyboard (mpv's `focused`; None until it says, or where it cannot say).
+    focused: Option<bool>,
+    /// Keys that came with Command, Option or Control while the system's reading had shown none of them held.
+    unread_modifiers: u8,
+    /// The log says how this Mac's modifier keys reach the host (once per session).
+    modifiers_noted: bool,
     last_state: Option<ControlState>,
 }
+
+/// Keys with a modifier that the system's reading never showed before saying in the log that it does not.
+const UNREAD_MODIFIERS_NOTE_AFTER: u8 = 3;
 
 pub struct ViewerControlLink {
     inner: Mutex<Inner>,
     send: SendFn,
     log: LogFn,
+    /// The app's clipboard, and this link's number in it (the same for every session, so that what came from the
+    /// host is not sent back to it after a reconnect).
+    clipboard: Option<(Arc<ClipboardSync>, u64)>,
     started: Instant,
     stopped: AtomicBool,
 }
 
 impl ViewerControlLink {
-    pub fn start(send: SendFn, log: LogFn) -> Arc<Self> {
+    /// `clipboard`: the app's, shared with the host while this viewer controls it.
+    pub fn start(send: SendFn, log: LogFn, clipboard: Option<Arc<ClipboardSync>>) -> Arc<Self> {
         let link = Arc::new(Self {
             inner: Mutex::new(Inner::default()),
             send,
             log,
+            clipboard: clipboard.map(|sync| {
+                let link = sync.new_link();
+                (sync, link)
+            }),
             started: Instant::now(),
             stopped: AtomicBool::new(false),
         });
@@ -97,7 +121,10 @@ impl ViewerControlLink {
         inner.sid = sid.to_string();
         inner.control = key.map(|k| ViewerControl::new(&k, false, self.now_us()).with_mac_keyboard(cfg!(target_os = "macos")));
         inner.displays = key.map(|k| ViewerDisplays::new(&k));
+        inner.clip = key.and_then(|k| self.clipboard.as_ref().map(|(sync, link)| ClipLink::viewer(sync, *link, &k)));
         inner.last_state = None;
+        inner.unread_modifiers = 0;
+        inner.modifiers_noted = false;
     }
 
     /// The user asks for control (true) or gives it back to just watch (false).
@@ -112,13 +139,23 @@ impl ViewerControlLink {
     /// A side-channel datagram from the host.
     pub fn on_datagram(&self, payload: &[u8]) {
         let now = self.now_us();
-        let mut inner = self.inner.lock().unwrap();
-        if displays::is_display_datagram(payload) {
-            if let Some(displays) = inner.displays.as_mut() {
-                displays.on_datagram(payload, now);
+        let mut notes = Vec::new();
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if displays::is_display_datagram(payload) {
+                if let Some(displays) = inner.displays.as_mut() {
+                    displays.on_datagram(payload, now);
+                }
+            } else if clips::is_clipboard_datagram(payload) {
+                if let Some(clip) = inner.clip.as_mut() {
+                    clip.on_datagram(payload, now, &mut notes);
+                }
+            } else if let Some(control) = inner.control.as_mut() {
+                control.on_datagram(payload);
             }
-        } else if let Some(control) = inner.control.as_mut() {
-            control.on_datagram(payload);
+        }
+        for line in notes {
+            (self.log)(&line);
         }
     }
 
@@ -163,6 +200,7 @@ impl ViewerControlLink {
         inner.section_on = false;
         // the new mpv starts again from 0,0: that is not a move
         inner.mouse = (0.0, 0.0, false);
+        inner.focused = None;
         inner.name_request = Some(ipc.command(&[json!("client_name")]));
         inner.ipc = Some(ipc);
     }
@@ -184,14 +222,33 @@ impl ViewerControlLink {
                     if args.len() >= 4 && args[0] == "key-binding" && args[1] == keys::BINDING {
                         // the scale is how far a touchpad scrolled, in wheel notches (1 for keys, buttons and older mpv)
                         let scale = args.get(5).and_then(|s| s.parse::<f64>().ok()).filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0);
+                        let focused = inner.focused == Some(true);
+                        let mut unread = false;
                         if let Some(control) = inner.control.as_mut() {
                             control.key_binding_scaled(args[2], args[3], scale);
+                            // a Mac's key that went down with Command, Option or Control, none of which the system
+                            // has shown held so far: it does not say (the reading is in `poll`)
+                            let modifier = keys::parse_mpv_key(args[3])
+                                .is_some_and(|(mods, _)| mods.0 & (Mods::CTRL | Mods::ALT | Mods::META) != 0);
+                            unread = cfg!(target_os = "macos")
+                                && focused
+                                && modifier
+                                && args[2].starts_with('d')
+                                && control.granted()
+                                && !control.modifiers_live();
+                        }
+                        if unread {
+                            inner.unread_modifiers = inner.unread_modifiers.saturating_add(1);
                         }
                     }
                 }
                 Some("property-change") => {
                     let number = |v: &Value, key: &str| v.get(key).and_then(Value::as_f64).unwrap_or(0.0);
                     match msg.name.as_deref() {
+                        Some(observed::FOCUSED) => {
+                            inner.focused = msg.data.as_bool();
+                            return;
+                        }
                         Some(observed::MOUSE_POS) => {
                             let (x, y) = (number(&msg.data, "x"), number(&msg.data, "y"));
                             let hover = msg.data.get("hover").and_then(Value::as_bool).unwrap_or(false);
@@ -235,14 +292,38 @@ impl ViewerControlLink {
     fn poll(&self) {
         let now = self.now_us();
         let mut note = None;
-        let (datagram, pick) = {
+        let mut modifier_note = None;
+        let mut clip_notes = Vec::new();
+        let (datagram, pick, clips) = {
             let mut guard = self.inner.lock().unwrap();
             let inner = &mut *guard;
             let released = inner.released;
+            let focused = inner.focused == Some(true);
             let Some(control) = inner.control.as_mut() else { return };
             // This computer may control the host as soon as it connects: take it, unless the user gave it back.
             if control.state(now) == ControlState::Allowed && !released {
                 control.set_wants(true);
+            }
+            // A Mac's Command, Option and Control by themselves, while the player has the keyboard.
+            if cfg!(target_os = "macos") {
+                let held = if focused && control.granted() { keyboard_modifiers() } else { None };
+                control.modifiers(held, now);
+                if !inner.modifiers_noted {
+                    let line = if control.modifiers_live() {
+                        Some("[control] this Mac's Command, Option and Control keys reach the host by themselves too")
+                    } else if inner.unread_modifiers >= UNREAD_MODIFIERS_NOTE_AFTER {
+                        Some(
+                            "[control] macOS does not say which of Command, Option and Control are held: they reach \
+                             the host only together with another key",
+                        )
+                    } else {
+                        None
+                    };
+                    if line.is_some() {
+                        inner.modifiers_noted = true;
+                        modifier_note = line;
+                    }
+                }
             }
             let datagram = control.poll(now);
             let state = control.state(now);
@@ -272,12 +353,22 @@ impl ViewerControlLink {
                 None => None,
             };
             Self::sync_section(inner, granted);
-            (datagram, pick)
+            // the clipboard: this computer's is read only while the player has the keyboard (where mpv cannot say,
+            // on Windows, it is taken to have it)
+            let may_read = inner.focused.unwrap_or(!cfg!(target_os = "macos"));
+            let clips = match inner.clip.as_mut() {
+                Some(clip) => clip.poll(granted, may_read, now, &mut clip_notes),
+                None => Vec::new(),
+            };
+            (datagram, pick, clips)
         };
-        if let Some(line) = note {
+        for line in [note, modifier_note].into_iter().flatten() {
             (self.log)(line);
         }
-        for datagram in [datagram, pick].into_iter().flatten() {
+        for line in clip_notes {
+            (self.log)(&line);
+        }
+        for datagram in [datagram, pick].into_iter().flatten().chain(clips) {
             (self.send)(&datagram);
         }
     }
@@ -320,6 +411,7 @@ impl ViewerControlLink {
         let mut inner = self.inner.lock().unwrap();
         inner.control = None;
         inner.displays = None;
+        inner.clip = None;
         inner.sid.clear();
         let _ = &inner.last_state;
         Self::sync_section(&mut inner, false);
@@ -330,9 +422,44 @@ impl ViewerControlLink {
         let mut inner = self.inner.lock().unwrap();
         inner.control = None;
         inner.displays = None;
+        inner.clip = None;
         Self::sync_section(&mut inner, false);
         inner.ipc = None;
     }
+}
+
+/// The Mac keyboard's Command, Option and Control as the system has them now ([`Mods`] bits). The right Option key is
+/// left out: mpv takes it as AltGr, which types characters (and reports no Alt with them).
+#[cfg(target_os = "macos")]
+fn keyboard_modifiers() -> Option<u8> {
+    use objc2_core_graphics::{CGEventSource, CGEventSourceStateID};
+    Some(mac_modifier_bits(CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState).0))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn keyboard_modifiers() -> Option<u8> {
+    None
+}
+
+/// `CGEventFlags` as [`Mods`] bits: Control, Option (the left one, by its device bit) and Command.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+fn mac_modifier_bits(flags: u64) -> u8 {
+    const CONTROL: u64 = 0x0004_0000;
+    const OPTION: u64 = 0x0008_0000;
+    const COMMAND: u64 = 0x0010_0000;
+    /// `NX_DEVICELALTKEYMASK`: of the two Option keys, the left one is down.
+    const LEFT_OPTION: u64 = 0x0000_0020;
+    let mut mods = 0;
+    if flags & CONTROL != 0 {
+        mods |= Mods::CTRL;
+    }
+    if flags & OPTION != 0 && flags & LEFT_OPTION != 0 {
+        mods |= Mods::ALT;
+    }
+    if flags & COMMAND != 0 {
+        mods |= Mods::META;
+    }
+    mods
 }
 
 #[cfg(test)]
@@ -383,7 +510,8 @@ mod tests {
         fn new() -> Self {
             let (tx, to_host) = mpsc::channel();
             let tx = Mutex::new(tx);
-            let link = ViewerControlLink::start(Arc::new(move |d: &[u8]| tx.lock().unwrap().send(d.to_vec()).is_ok()), Arc::new(|_: &str| {}));
+            let link =
+                ViewerControlLink::start(Arc::new(move |d: &[u8]| tx.lock().unwrap().send(d.to_vec()).is_ok()), Arc::new(|_: &str| {}), None);
             let rec = Recorder::default();
             let host = HostControl::new(&KEY, Grant::Allow, Box::new(rec.clone()));
             let mut pair = Self { link, to_host, host, rec, started: Instant::now() };
@@ -478,5 +606,20 @@ mod tests {
         p.mpv(r#"{"event":"client-message","args":["key-binding","hdrcast-input","um-","MBTN_LEFT","","1.000000",""]}"#);
         assert_eq!(p.injected(), ["wheel 0 -30", "wheel 0 120", "wheel 0 120", "Left down", "Left up"]);
         p.link.stop();
+    }
+
+    #[test]
+    fn a_macs_modifier_flags_become_the_controls_bits() {
+        assert_eq!(mac_modifier_bits(0), 0);
+        // caps lock, Shift and the numeric pad flags are not among the three
+        assert_eq!(mac_modifier_bits(0x0001_0000 | 0x0002_0000 | 0x0020_0000 | 0x0000_0102), 0);
+        // Control (left device bit 0x01), Command (left 0x08)
+        assert_eq!(mac_modifier_bits(0x0004_0001), Mods::CTRL);
+        assert_eq!(mac_modifier_bits(0x0010_0008), Mods::META);
+        // left Option is Alt; the right one alone (device bit 0x40) is AltGr, typing characters
+        assert_eq!(mac_modifier_bits(0x0008_0020), Mods::ALT);
+        assert_eq!(mac_modifier_bits(0x0008_0040), 0);
+        assert_eq!(mac_modifier_bits(0x0008_0060), Mods::ALT);
+        assert_eq!(mac_modifier_bits(0x001C_0029), Mods::CTRL | Mods::ALT | Mods::META);
     }
 }

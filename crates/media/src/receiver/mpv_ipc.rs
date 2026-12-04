@@ -149,8 +149,11 @@ pub mod observed {
     /// Remote control: the window's size and the margins around the picture (`{"w","h","ml","mr","mt","mb",…}`),
     /// needed to turn a pointer position into a position on the host's screen. Read from the raw message too.
     pub const OSD_DIMENSIONS: &str = "osd-dimensions";
+    /// Remote control: whether the player's window has the keyboard (`true` / `false`; nothing where the window
+    /// cannot say). A Mac's modifier keys held by themselves, and the clipboard, are read only while it has.
+    pub const FOCUSED: &str = "focused";
 
-    pub const ALL: [(i64, &str); 14] = [
+    pub const ALL: [(i64, &str); 15] = [
         (1, DEMUXER_CACHE_DURATION),
         (2, PAUSED_FOR_CACHE),
         (3, FRAME_DROP_COUNT),
@@ -165,6 +168,7 @@ pub mod observed {
         (12, FULLSCREEN),
         (13, MOUSE_POS),
         (14, OSD_DIMENSIONS),
+        (15, FOCUSED),
     ];
 
     /// One `observe_property` command line per entry of [`ALL`].
@@ -308,7 +312,7 @@ impl MpvStatusModel {
     }
 
     /// Applies a property-change message; returns false for other messages and for properties the model does
-    /// not keep (mouse-pos and osd-dimensions among them).
+    /// not keep (mouse-pos, osd-dimensions and focused among them).
     pub fn apply(&mut self, msg: &MpvIpcMessage) -> bool {
         match &msg.name {
             Some(name) if msg.is_property_change() => self.apply_property(name, &msg.data),

@@ -11,6 +11,10 @@ const HEADER: usize = 9;
 /// Events carried per datagram (the oldest unacknowledged ones): 14 + 32 * 8 bytes of plaintext stays far below
 /// any path MTU.
 pub const MAX_EVENTS_PER_PACKET: usize = 32;
+/// `arg` of a modifier key's own key-up ([`crate::keys::Mods::key_code`]) when the viewer let go of it without its
+/// user doing so (the player lost the keyboard, a Command+Tab away): a host that is not a Mac keeps a Win or Alt key
+/// that was not used with another key from opening the Start menu or a menu bar.
+pub const RELEASED_UNUSED: i16 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -161,6 +165,9 @@ pub struct Channel {
     recv_dir: u8,
     send_counter: u64,
     recv_counter: u64,
+    /// With a replay window ([`Channel::clipboard_host`]): which of the 128 counters up to `recv_counter` were opened
+    /// (bit n = `recv_counter - n`). Without one, only datagrams newer than every one before are opened.
+    window: Option<u128>,
 }
 
 impl Channel {
@@ -183,9 +190,19 @@ impl Channel {
         Self::new(key, crate::displays::PICK, crate::displays::LIST)
     }
 
+    /// The host's end of the clipboard ([`crate::clipboard`]): the same key, with the clipboard's kinds as direction
+    /// bytes, and a replay window, because a clip's chunks may overtake each other on the way.
+    pub fn clipboard_host(key: &[u8; 32]) -> Self {
+        Self { window: Some(0), ..Self::new(key, crate::clipboard::FROM_HOST, crate::clipboard::FROM_VIEWER) }
+    }
+
+    pub fn clipboard_viewer(key: &[u8; 32]) -> Self {
+        Self { window: Some(0), ..Self::new(key, crate::clipboard::FROM_VIEWER, crate::clipboard::FROM_HOST) }
+    }
+
     fn new(key: &[u8; 32], send_dir: u8, recv_dir: u8) -> Self {
         let cipher = ChaCha20Poly1305::new_from_slice(key).expect("a 32-byte key");
-        Self { cipher, send_dir, recv_dir, send_counter: 0, recv_counter: 0 }
+        Self { cipher, send_dir, recv_dir, send_counter: 0, recv_counter: 0, window: None }
     }
 
     fn nonce(dir: u8, counter: u64) -> [u8; 12] {
@@ -210,18 +227,35 @@ impl Channel {
     }
 
     /// The plaintext of an authentic datagram that is newer than every one opened before; `None` for anything
-    /// else (forged, from our own direction, replayed, or overtaken on the way).
+    /// else (forged, from our own direction, replayed, or overtaken on the way). With a replay window, one that was
+    /// overtaken is still opened, once, unless 128 newer ones came first.
     pub fn open(&mut self, datagram: &[u8]) -> Option<Vec<u8>> {
         if datagram.len() < HEADER + 16 || datagram[0] != self.recv_dir {
             return None;
         }
         let counter = u64::from_be_bytes(datagram[1..9].try_into().ok()?);
-        if counter <= self.recv_counter {
+        if counter == 0 {
             return None;
+        }
+        if counter <= self.recv_counter {
+            let age = self.recv_counter - counter;
+            match self.window {
+                Some(seen) if age < 128 && seen & (1u128 << age) == 0 => {}
+                _ => return None,
+            }
         }
         let nonce = Self::nonce(self.recv_dir, counter);
         let plain = self.cipher.decrypt((&nonce).into(), Payload { msg: &datagram[HEADER..], aad: AAD }).ok()?;
-        self.recv_counter = counter;
+        if let Some(seen) = self.window.as_mut() {
+            if counter > self.recv_counter {
+                let shift = counter - self.recv_counter;
+                *seen = if shift >= 128 { 0 } else { *seen << shift };
+                *seen |= 1;
+            } else {
+                *seen |= 1u128 << (self.recv_counter - counter);
+            }
+        }
+        self.recv_counter = self.recv_counter.max(counter);
         Some(plain)
     }
 }
@@ -296,5 +330,38 @@ mod tests {
         let mut stranger = Channel::viewer(&[8u8; 32]);
         assert!(host.open(&stranger.seal(b"hello")).is_none());
         assert_eq!(viewer.open(&host.seal(b"ack")).as_deref(), Some(&b"ack"[..]));
+    }
+
+    #[test]
+    fn the_clipboards_channel_opens_what_overtook_each_other_but_only_once() {
+        let key = [7u8; 32];
+        let mut viewer = Channel::clipboard_viewer(&key);
+        let mut host = Channel::clipboard_host(&key);
+        let sealed: Vec<Vec<u8>> = (0..200u32).map(|i| host.seal(&i.to_be_bytes())).collect();
+        // 3 before 1 and 2, then 2, 1: all opened; again: none
+        for i in [2, 0, 1] {
+            assert_eq!(viewer.open(&sealed[i]).as_deref(), Some(&(i as u32).to_be_bytes()[..]), "{i}");
+        }
+        for i in [2, 0, 1] {
+            assert!(viewer.open(&sealed[i]).is_none(), "{i} replayed");
+        }
+        // one that 128 newer ones overtook is too old to tell from a replay
+        assert!(viewer.open(&sealed[150]).is_some());
+        assert!(viewer.open(&sealed[22]).is_none());
+        assert!(viewer.open(&sealed[23]).is_some());
+        assert!(viewer.open(&sealed[23]).is_none());
+        // the kinds are the clipboard's, the remote control's channel does not take them (and the other way round)
+        assert_eq!(sealed[0][0], crate::clipboard::FROM_HOST);
+        assert!(Channel::viewer(&key).open(&sealed[3]).is_none());
+        assert!(viewer.open(&Channel::host(&key).seal(b"state")).is_none());
+        // the window does not change the remote control's channel: one overtaken there stays shut
+        let mut strict = Channel::viewer(&key);
+        let (first, second) = (Channel::host(&key).seal(b"1"), {
+            let mut h = Channel::host(&key);
+            h.seal(b"1");
+            h.seal(b"2")
+        });
+        assert!(strict.open(&second).is_some());
+        assert!(strict.open(&first).is_none());
     }
 }

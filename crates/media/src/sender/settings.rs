@@ -83,6 +83,13 @@ pub struct SenderSettings {
     pub upload_mbps: i32,
     /// A broadcast ends by itself a little after everyone who watched it has left (docs/design.md §8.10).
     pub end_when_viewers_leave: bool,
+    /// Viewers may ask for a lower bitrate than this computer's setting (docs/design.md §8.13): each stream runs at
+    /// the lowest rate one of its viewers asked for. Off: the settings, whatever they ask.
+    pub bitrate_requests: bool,
+    /// The UDP port the router forwards to this computer because its owner set that up by hand, for routers whose
+    /// UPnP does not work (docs/network.md §1.1): sharing uses this port and does not ask the router. 0 = none
+    /// (any free port, forwarded by UPnP).
+    pub fixed_port: i32,
 
     // ---- control mode (docs/design.md §11) ----
     /// Offer control mode: a viewer may ask for the low-latency stream for remote control instead of the buffered
@@ -128,6 +135,8 @@ impl SenderSettings {
     /// Control mode's bitrate when nobody chose one: Moonlight's 1080p60 default is 20 Mbps and its 4K60 one 80;
     /// a desktop at 4K, mostly still, looks sharp at 30 with a frame of rate buffer.
     pub const DEFAULT_CONTROL_BITRATE_MBPS: i32 = 30;
+    /// The ports [`fixed_port`](Self::fixed_port) may be (any other number means none): not the well-known ones.
+    pub const FIXED_PORTS: std::ops::RangeInclusive<i32> = 1024..=65535;
 
     /// Whether control mode can be offered: switched on, and NVENC encodes (it runs inside the capture engine).
     pub fn offers_control_mode(&self, nvenc_available: bool) -> bool {
@@ -164,6 +173,8 @@ impl SenderSettings {
             max_viewers: 4,
             upload_mbps: 0,
             end_when_viewers_leave: true,
+            bitrate_requests: true,
+            fixed_port: 0,
 
             control_mode: true,
             control_bitrate_mbps: Self::DEFAULT_CONTROL_BITRATE_MBPS,
@@ -208,6 +219,9 @@ impl SenderSettings {
         }
         self.max_viewers = self.max_viewers.clamp(1, 16);
         self.upload_mbps = self.upload_mbps.clamp(0, 100_000);
+        if !Self::FIXED_PORTS.contains(&self.fixed_port) {
+            self.fixed_port = 0;
+        }
         self.control_bitrate_mbps = self.control_bitrate_mbps.clamp(1, 500);
         if !(10..=240).contains(&self.control_fps) {
             self.control_fps = 60;
