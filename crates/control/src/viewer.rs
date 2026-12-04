@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use crate::keys::{parse_mpv_key, Input, Key, Mods};
+use crate::keys::{parse_mpv_key, Input, Key, Mods, CAPS_LOCK_CODE};
 use crate::wire::{Channel, Event, EventKind, GrantState, HostMessage, ViewerMessage, MAX_EVENTS_PER_PACKET, RELEASED_UNUSED};
 
 /// Pointer moves are sent at most this often (125 Hz); the newest position wins.
@@ -84,6 +84,11 @@ pub struct ViewerControl {
     shifted_input_us: Option<i64>,
     /// Shift taps sent so far.
     shift_taps: u32,
+    /// The keyboard's Caps Lock (on or off) as last read while the player had the keyboard; `None` until the first
+    /// reading since the player got it ([`ViewerControl::caps_lock`]).
+    caps: Option<bool>,
+    /// Presses of Caps Lock sent so far.
+    caps_presses: u32,
 }
 
 impl ViewerControl {
@@ -111,6 +116,8 @@ impl ViewerControl {
             shift: ShiftPress::Up,
             shifted_input_us: None,
             shift_taps: 0,
+            caps: None,
+            caps_presses: 0,
         }
     }
 
@@ -289,6 +296,38 @@ impl ViewerControl {
         }
     }
 
+    /// Whether the keyboard's Caps Lock is on (`Some`) as the system has it now, while the player has the keyboard;
+    /// `None` while another window has it. Call before [`ViewerControl::modifiers`], with the same reading.
+    ///
+    /// mpv never reports Caps Lock. A Mac's switches on and off with each press, so a change while the player has the
+    /// keyboard is one press, and the host gets a press of its own (0.3.14): its Caps Lock does whatever it does there
+    /// (an input method may switch language on it). The two are not kept the same, and a change made elsewhere (the
+    /// state the player finds when it gets the keyboard) is no press. A PC's is left alone: Windows hands mpv the
+    /// characters with it applied already, and the host's own would apply it a second time.
+    pub fn caps_lock(&mut self, on: Option<bool>) {
+        if !self.granted() || !self.mac_keyboard {
+            self.caps = None;
+            return;
+        }
+        let Some(on) = on else {
+            self.caps = None;
+            return;
+        };
+        if self.caps.replace(on).is_none_or(|was| was == on) {
+            return;
+        }
+        // pressed while Shift was held: that Shift was not pressed by itself (one let go of just before goes first)
+        self.shift_saw_input(false);
+        self.push(Event { kind: EventKind::KeyDown, mods: self.modifiers_held, code: CAPS_LOCK_CODE, arg: 0 });
+        self.push(Event { kind: EventKind::KeyUp, mods: self.modifiers_held, code: CAPS_LOCK_CODE, arg: 0 });
+        self.caps_presses = self.caps_presses.saturating_add(1);
+    }
+
+    /// How many presses of Caps Lock were sent ([`ViewerControl::caps_lock`]).
+    pub fn caps_presses(&self) -> u32 {
+        self.caps_presses
+    }
+
     /// The keyboard's own modifiers are being reported ([`ViewerControl::modifiers`]).
     pub fn modifiers_live(&self) -> bool {
         self.modifiers_live
@@ -397,6 +436,7 @@ impl ViewerControl {
         self.modifier_set_by_key = [None; 4];
         self.shift = ShiftPress::Up;
         self.shifted_input_us = None;
+        self.caps = None;
     }
 
     fn push(&mut self, event: Event) {

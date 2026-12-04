@@ -1182,7 +1182,8 @@ answer: "hdrcast/v1/answer-device" gid  sid  t  ok(true|false)  reason  cands  �
   这个段只在主播允许期间启用（拖拽不会拖动播放器窗口：`--window-dragging=no` 一直开着，§3.1）；`Ctrl+Alt+ENTER`（本地切全屏）和 `Ctrl+Alt+O`
   （悬浮窗，§3.3）留给播放器自己，`Esc` 和其余的键都给主播。窗口的关闭按钮不是键，控制时也是停止观看。
 - mpv 报的字符已经带了 Shift（`A`、`!`），修饰键只作为别的键的前缀出现（`Ctrl+c`），单独按 Shift / Ctrl 不会上报。
-  Mac 观众另外自己读系统的修饰键，单独按、按住都能到主播（0.3.12 起，见下面"Mac 的键盘"）；单独点一下 `Shift` 两种观众都能到（0.3.13 起，见下面"单独点一下 Shift"）。
+  Mac 观众另外自己读系统的修饰键，单独按、按住都能到主播（0.3.12 起，见下面"Mac 的键盘"）；单独点一下 `Shift` 两种观众都能到（0.3.13 起，见下面"单独点一下 Shift"）；
+  Mac 观众按 `Caps Lock` 主播也按一下（0.3.14 起，见下面"Caps Lock"）。
 - 播放器有没有键盘：观察 mpv 的 `focused` 属性（Windows：窗口的 `WM_SETFOCUS` / `WM_KILLFOCUS`；macOS：mpv 是不是前台程序，`NSApp.isActive`）。
   用在观众自己读的修饰键和剪贴板（§9.3）上；mpv 没说之前当作没有（Windows 上剪贴板当作有）。
 
@@ -1203,6 +1204,8 @@ answer: "hdrcast/v1/answer-device" gid  sid  t  ok(true|false)  reason  cands  �
   单独的修饰键（0.3.12 起，Mac 观众）是 0x120000 + 修饰键位（Ctrl 0x120002、Alt 0x120004、Meta 0x120008），键下 / 键上，
   参数 1 表示"不是用户松开的，是观众替他松开的"（播放器失去了键盘）。`Shift` 是 0x120001（0.3.13 起，两种观众），只作为一次点按出现：键下后紧跟键上。
   0.3.11 及以前的主播不认识这些键码，跳过，和以前一样；0.3.12 的主播已经认得 0x120001。
+  `Caps Lock` 是 0x120010（0.3.14 起，Mac 观众），也只作为一次按键出现（键下紧跟键上）；0.3.13 及以前的主播跳过。它不放进命名键：mpv 没有这个键名，
+  0.3.14 之前装好的输入程序（§9.1）遇到不认识的键码会断开连接。
 
 **主播端执行**（`HostControl` + `Injector`）：
 
@@ -1240,6 +1243,21 @@ answer: "hdrcast/v1/answer-device" gid  sid  t  ok(true|false)  reason  cands  �
   - 不算的：播放器拿到键盘时已经按着的（`Shift` + 点击进窗口）；松开之前播放器失去了键盘的；和别的修饰键一起按的，所以 `Ctrl+Shift`、`Alt+Shift`
     （Windows 切键盘布局）到不了主播。Mac 的右 `Option`（AltGr）不在读数里，和它一起单按的 `Shift` 也会发。
   - 每次会话第一次发出时日志说一句 `[control] a Shift pressed by itself went to the host (input methods switch language on it)`。
+- **`Caps Lock`**（0.3.14 起，Mac 观众；主播也要 0.3.14）。mpv 不报 `Caps Lock`，0.3.13 及以前在 Mac 上按它，主播那边没反应。
+  Mac 的 `Caps Lock` 每按一次就在开、关之间切一次（没开"用大写锁定键切换 ABC 输入法"时），所以播放器有键盘时，观众在上面那个读数里看 Caps Lock 位
+  （`kCGEventFlagMaskAlphaShift`，0x10000），每变一次就发一个 `Caps Lock` 键下、紧跟一个键上；主播照着按一下自己的 `Caps Lock`
+  （Windows 注入 `VK_CAPITAL`，带扫描码），它在主播那边起什么作用就起什么作用（大写锁定、输入法的切换）。
+  - 只转发"按了一下"，不让两边的状态一样：播放器拿到键盘时 Mac 是开是关不算按键，在别的窗口里、收回控制期间按的也不算。字母照 mpv 报的发
+    （Mac 上的 mpv 用 `charactersIgnoringModifiers`，按苹果的说明只算 Shift、不算 Caps Lock，没在真机上验证），大小写由主播自己的 `Caps Lock` 决定。
+  - 按住 `Shift` 时按的 `Caps Lock` 让这次 `Shift` 不算单独点按；单独点的 `Shift` 刚松开、还没发出去时按 `Caps Lock`：先发 Shift，再发 Caps Lock。
+  - Windows 观众不转发：Windows 交给 mpv 的字符已经按观众本机的大写锁定变过大小写，主播再按一次会把字母又翻回去。Windows 观众的 `Caps Lock` 照旧只在本机起作用。
+    Mac 观众开"用大写锁定键切换 ABC 输入法"时，短按只切 Mac 的输入法、不改这一位，主播收不到；长按打开大写锁定时才收到。
+  - Windows 主播的 `Caps Lock` 总由 HdrCast 自己按，不经过输入服务（§9.1 的协议里没有它）：交给输入服务、还没打出来的键先打（最多等 20 ms）再按。
+    所以以管理员身份运行的窗口在前台时按不到，这时日志说一句
+    `[control] the viewer's Caps Lock does not reach a window of a program run as administrator (the HdrCast input service cannot press it)`。
+    Mac 主播不理会（macOS 上程序发出的 `Caps Lock` 键切不了大写锁定）。
+  - 每次会话第一次发出时观众日志说一句 `[control] Caps Lock went to the host: each press of it here presses the host's`；主播是 dry run 时日志写
+    `Caps Lock down` / `up`。
 - **指针在哪块显示器上**（`ControlHub`）：两路流（观看的、控制模式的 §11）启动时都把采集的显示器（引擎认的名字，如 `\\.\DISPLAY2`）告诉它，
   它查出这块显示器的矩形，之后放进来的会话都按它换算。0.3.7 的控制模式漏了这一步（0.3.8 修好）：只开控制模式时指针一直落在默认的 (0,0) 1920×1080 上，
   在左上角的 4K 屏上只走到观众所指位置的一半，离左上角越远偏得越多。有会话时每秒按名字重查一次矩形（分辨率和排列会变，Sunshine、Parsec
@@ -1282,7 +1300,7 @@ answer: "hdrcast/v1/answer-device" gid  sid  t  ok(true|false)  reason  cands  �
   向服务管理器注册服务 `HdrCastInput`（`CreateServiceW`：LocalSystem、按需启动、命令行里程序带引号），并设服务的访问控制：SYSTEM 和管理员照默认，装它的这个用户只能**查询和启动**，不能停止、修改、删除。
   关掉开关就是同样的 `uninstall`（停服务、删服务、删这两个文件和空文件夹；用应用旁边那份来跑，装好的那份删不掉自己）。服务管理器是直接调 API 问的，不看任何工具的输出，所以和系统语言无关。
 - **协议**（`elevated::Frame`）：1 字节标签 + 定长字段，小端：`Hello`（显示器 x、y、宽、高，各 f64）、`Pointer`（x、y，u16）、`Button`（键、按下）、`Wheel`（轴、i16）、
-  `Modifier`（位、按下）、`Key`（`Key::code()`，u32；按下）。协议号写在管道名里：应用和输入进程不一致时互相看不见；设置页拿装好时写下的协议号和这一版比，
+  `Modifier`（位、按下）、`Key`（`Key::code()`，u32；按下）。`Caps Lock`（0.3.14，§9）不在里面：应用自己按。协议号写在管道名里：应用和输入进程不一致时互相看不见；设置页拿装好时写下的协议号和这一版比，
   不一致就显示"重新设置"。
 - **信任**。输入进程听从"这个用户自己的进程"写进管道的输入，不再多问：等于允许这个用户的普通程序越过 UAC 去操作管理员窗口（微软不把 UAC 当安全边界；Parsec 的服务也是同一个交换）。
   它能做的只有输入；只在有人被授予控制时才会被启动（服务按需启动），45 s 后自己退出；它是 SYSTEM，所以：程序放在 Program Files、令牌去掉全部特权、不碰安全桌面。设置页默认关着。
@@ -1382,7 +1400,7 @@ ack    1 | 3 | serial u32 | 这之前的块都到了 u32 | 之后 64 块的位�
 | Windows 防火墙规则 + **放行…** | 没有对应物（界面不显示这一栏）；UPnP 照做 |
 | 稳定 IPv6 地址：`GetAdaptersAddresses` 的 SuffixOrigin / DAD 状态 | `getifaddrs` + `SIOCGIFAFLAG_IN6`（跳过 temporary / deprecated） |
 | `SendInput` | Quartz 事件（`CGEventPost`），需要"辅助功能"授权；字符键按 US 键位表给键码，表里没有的当 Unicode 文本；双击靠自己数点击次数 |
-| 观众的 `Ctrl`、Win 键 | Mac 观众：`Command` 当 `Ctrl`、`Control` 当 Win 键（主播不是 Mac 时，0.3.9 起，§9）；mpv 的菜单快捷键关掉（`--macos-menu-shortcuts=no`）。单独的修饰键：播放器有键盘时读 `CGEventSourceFlagsState(HIDSystemState)`（0.3.12 起，§9）；Windows 观众读 `GetAsyncKeyState`，只用来发单独点一下的 `Shift`（0.3.13 起） |
+| 观众的 `Ctrl`、Win 键 | Mac 观众：`Command` 当 `Ctrl`、`Control` 当 Win 键（主播不是 Mac 时，0.3.9 起，§9）；mpv 的菜单快捷键关掉（`--macos-menu-shortcuts=no`）。单独的修饰键：播放器有键盘时读 `CGEventSourceFlagsState(HIDSystemState)`（0.3.12 起，§9）；Windows 观众读 `GetAsyncKeyState`，只用来发单独点一下的 `Shift`（0.3.13 起）；Mac 观众用同一个读数里的 Caps Lock 位转发 `Caps Lock`（0.3.14 起） |
 | 剪贴板：`GetClipboardSequenceNumber` + arboard | `NSPasteboard.changeCount` + 类型列表，PNG 原样读；读内容可能被系统问用户（macOS 15.4 起的预览功能，§9.3） |
 | 悬浮窗：`EnumWindows` 找 mpv 的窗口，切到别的程序就藏起来 | `CGWindowListCopyWindowInfo` 找 mpv 的窗口，别的程序的窗口压到悬浮窗时藏起来；mpv 用 `--native-fs=no` 在同一个 Space 里全屏（0.3.9 起，§3.3） |
 | 剪贴板里有邀请时自动提示 | 不做（macOS 会向用户报告每一次读剪贴板）；用 **我有邀请码** / **粘贴邀请码** |

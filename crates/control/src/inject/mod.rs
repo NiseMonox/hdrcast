@@ -43,6 +43,9 @@ pub trait Injector: Send {
     /// `bit` is one of the [`crate::keys::Mods`] constants.
     fn modifier(&mut self, bit: u8, down: bool);
     fn key(&mut self, key: Key, down: bool);
+    /// The Caps Lock key goes down or up ([`crate::keys::CAPS_LOCK_CODE`]): this computer's Caps Lock does whatever
+    /// a press of it does here. Nothing on a Mac, where a program's press of it switches nothing.
+    fn caps_lock(&mut self, _down: bool) {}
     /// The viewer this injector serves is (`true`) or is no longer (`false`) controlling this computer. The first
     /// input follows soon after a `true`: a chance to get ready (Windows: start the input service).
     fn activate(&mut self, _on: bool) {}
@@ -124,6 +127,9 @@ impl Injector for SystemInjector {
     }
     fn key(&mut self, key: Key, down: bool) {
         self.inner.key(key, down)
+    }
+    fn caps_lock(&mut self, down: bool) {
+        self.inner.caps_lock(down)
     }
     fn activate(&mut self, on: bool) {
         self.inner.activate(on)

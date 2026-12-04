@@ -32,6 +32,12 @@ impl Mods {
 /// Where the modifier keys' own codes start ([`Mods::key_code`]): well above the named keys.
 const MODIFIER_BASE: u32 = 0x0012_0000;
 
+/// The wire code of Caps Lock (0.3.14 on): a key-down and its key-up, together, for each time the viewer's user
+/// pressed it (docs/design.md §9). It sits beside the modifier keys' codes, above the named keys, so a host before
+/// 0.3.14 finds no key for it and skips the event; it is not one of the named keys because mpv never reports it
+/// (and the input program of a service set up before 0.3.14 would drop a key it does not know).
+pub const CAPS_LOCK_CODE: u32 = MODIFIER_BASE + 0x10;
+
 macro_rules! named_keys {
     ($($variant:ident = $name:literal),* $(,)?) => {
         /// Keys that are not a character. The order is the wire number; append, never reorder.
@@ -288,6 +294,18 @@ mod tests {
         assert_eq!(Mods::of_key_code(Mods::key_code(3)), None, "two modifiers are not one key");
         assert_eq!(Mods::of_key_code(Key::Char('a').code()), None);
         assert_eq!(Mods::of_key_code(Key::Named(NamedKey::F1).code()), None);
+    }
+
+    #[test]
+    fn caps_lock_has_a_code_of_its_own_that_older_hosts_skip() {
+        // what a host before 0.3.14 does with it: no key, no modifier, so the event is skipped
+        assert_eq!(Key::from_code(CAPS_LOCK_CODE), None);
+        assert_eq!(Mods::of_key_code(CAPS_LOCK_CODE), None);
+        for (bit, _) in Mods::ALL {
+            assert_ne!(Mods::key_code(bit), CAPS_LOCK_CODE);
+        }
+        // never bound in mpv's section: mpv has no name for it
+        assert!(!mpv_input_section("ipc_0").to_ascii_uppercase().contains("CAPS"));
     }
 
     #[test]

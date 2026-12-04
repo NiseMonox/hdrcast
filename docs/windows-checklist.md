@@ -379,6 +379,17 @@ remux 子进程的 `inputbw=5465531`，观众走 `ffmpeg -f data` → 守卫 →
 - [ ] 按住 `Shift` 去点别的窗口再松开、按住 `Shift` 点回播放窗口再松开：主播的都不切换。
 - [ ] 主播是 0.3.11：单点 `Shift` 没反应（和以前一样），别的键照常。
 
+## 22. Mac 观众的 Caps Lock（0.3.14；design §9 "Caps Lock"）
+
+Windows 这边当主播，观众是 Mac（Mac 那边的步骤见 macos-checklist 第 21 步），两边都要 0.3.14。
+
+- [ ] Mac 上每按一次 `Caps Lock`，主播的 `Caps Lock` 跟着切一次（屏幕上的大写指示 / 输入法的"A"），记事本里打出的字母大小写跟着变。
+- [ ] 打开"控制以管理员身份运行的程序"后，前台是管理员窗口（管理员身份的记事本）时按 `Caps Lock`：主播的不切换，日志有一句
+      `[control] the viewer's Caps Lock does not reach a window of a program run as administrator (the HdrCast input service cannot press it)`；
+      其它键照常。换回普通窗口再按：照常切换。
+- [ ] 快速打字中途按 `Caps Lock`（`ab` 然后 Caps 然后 `cd`）：`ab` 是原来的大小写，`cd` 是切换后的，顺序不乱。
+- [ ] 主播是 0.3.13：Mac 按 `Caps Lock` 没反应（和以前一样），别的键照常。
+
 ## 单机回环（不碰真实群组、路由器和朋友）
 
 开发时在一台电脑上同时跑主播和观众：

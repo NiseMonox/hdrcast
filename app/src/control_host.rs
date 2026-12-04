@@ -89,6 +89,9 @@ impl Injector for LoggingInjector {
         };
         self.say(format!("{kind} {}", if down { "down" } else { "up" }));
     }
+    fn caps_lock(&mut self, down: bool) {
+        self.say(format!("Caps Lock {}", if down { "down" } else { "up" }));
+    }
     fn set_display(&mut self, display: ScreenRect) {
         self.display = display;
         // the next move shows where pointers land now

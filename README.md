@@ -196,6 +196,10 @@ you cannot connect again for a minute).
   reaches the sharer, so an input method there switches between Chinese and English as usual. `Shift` pressed together
   with anything else (a key, a click, `Ctrl`, `Alt`) is not sent by itself: `Ctrl + Shift` and `Alt + Shift` alone do not
   reach the sharer.
+- **`Caps Lock` from a Mac** (0.3.14 on both sides): each press of `Caps Lock` on the Mac presses the Windows sharer's
+  `Caps Lock` once, which then does whatever it does there. The two are not kept in step: letters come out as the
+  sharer's `Caps Lock` says. With *Use Caps Lock to switch to and from ABC* on, a short press only switches the Mac's own
+  input source and is not sent. A PC viewer's `Caps Lock` stays on the PC (its letters already arrive in the case typed).
 - **Copy on one computer, paste on the other** (0.3.12 on both sides): while you control a computer, text and pictures
   copied on either one can be pasted on the other (up to 16 MB; files are not carried). What you copy in other programs on
   your own computer is sent when you go back to the player window; what the sharer had copied before you took control is

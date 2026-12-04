@@ -1469,7 +1469,7 @@ checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 
 [[package]]
 name = "hdrcast"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "arboard",
  "chrono",
@@ -1496,7 +1496,7 @@ dependencies = [
 
 [[package]]
 name = "hdrcast-capture"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "block2",
  "dispatch2",
@@ -1518,7 +1518,7 @@ dependencies = [
 
 [[package]]
 name = "hdrcast-control"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "chacha20poly1305",
  "core-foundation",
@@ -1528,7 +1528,7 @@ dependencies = [
 
 [[package]]
 name = "hdrcast-core"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
@@ -1547,7 +1547,7 @@ dependencies = [
 
 [[package]]
 name = "hdrcast-media"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "chacha20poly1305",
  "hdrcast-capture",
@@ -1560,7 +1560,7 @@ dependencies = [
 
 [[package]]
 name = "hdrcast-p2p"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "hdrcast-core",
  "hdrcast-media",

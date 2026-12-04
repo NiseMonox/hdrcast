@@ -63,6 +63,8 @@ struct Inner {
     modifiers_noted: bool,
     /// The log says a Shift pressed by itself went to the host (once per session).
     shift_noted: bool,
+    /// The log says Caps Lock went to the host (once per session).
+    caps_noted: bool,
     last_state: Option<ControlState>,
 }
 
@@ -127,6 +129,7 @@ impl ViewerControlLink {
         inner.unread_modifiers = 0;
         inner.modifiers_noted = false;
         inner.shift_noted = false;
+        inner.caps_noted = false;
     }
 
     /// The user asks for control (true) or gives it back to just watch (false).
@@ -286,6 +289,7 @@ impl ViewerControlLink {
         let mut note = None;
         let mut modifier_note = None;
         let mut shift_note = None;
+        let mut caps_note = None;
         let mut clip_notes = Vec::new();
         let (datagram, pick, clips) = {
             let mut guard = self.inner.lock().unwrap();
@@ -298,12 +302,17 @@ impl ViewerControlLink {
                 control.set_wants(true);
             }
             // The keyboard's own modifier keys, while the player has the keyboard: a Shift pressed by itself, and a
-            // Mac's Command, Option and Control by themselves.
-            let held = if focused && control.granted() { keyboard_modifiers() } else { None };
-            control.modifiers(held, now);
+            // Mac's Command, Option and Control by themselves, and its Caps Lock.
+            let reading = if focused && control.granted() { keyboard_state() } else { None };
+            control.caps_lock(reading.and_then(|(_, caps)| caps));
+            control.modifiers(reading.map(|(held, _)| held), now);
             if !inner.shift_noted && control.shift_taps() > 0 {
                 inner.shift_noted = true;
                 shift_note = Some("[control] a Shift pressed by itself went to the host (input methods switch language on it)");
+            }
+            if !inner.caps_noted && control.caps_presses() > 0 {
+                inner.caps_noted = true;
+                caps_note = Some("[control] Caps Lock went to the host: each press of it here presses the host's");
             }
             if cfg!(target_os = "macos") && !inner.modifiers_noted {
                 let line = if control.modifiers_live() {
@@ -358,7 +367,7 @@ impl ViewerControlLink {
             };
             (datagram, pick, clips)
         };
-        for line in [note, modifier_note, shift_note].into_iter().flatten() {
+        for line in [note, modifier_note, shift_note, caps_note].into_iter().flatten() {
             (self.log)(line);
         }
         for line in clip_notes {
@@ -424,18 +433,21 @@ impl ViewerControlLink {
     }
 }
 
-/// The Mac keyboard's Shift, Command, Option and Control as the system has them now ([`Mods`] bits). The right Option
-/// key is left out: mpv takes it as AltGr, which types characters (and reports no Alt with them).
+/// The Mac keyboard's Shift, Command, Option and Control as the system has them now ([`Mods`] bits), and whether its
+/// Caps Lock is on. The right Option key is left out: mpv takes it as AltGr, which types characters (and reports no
+/// Alt with them).
 #[cfg(target_os = "macos")]
-fn keyboard_modifiers() -> Option<u8> {
+fn keyboard_state() -> Option<(u8, Option<bool>)> {
     use objc2_core_graphics::{CGEventSource, CGEventSourceStateID};
-    Some(mac_modifier_bits(CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState).0))
+    let flags = CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState).0;
+    Some((mac_modifier_bits(flags), Some(mac_caps_lock(flags))))
 }
 
 /// The PC keyboard's Shift, Ctrl, Alt and Windows keys as they are now ([`Mods`] bits). Only Shift by itself is sent
-/// from these (the others go with the keys they are used with); the rest tell whether it was by itself.
+/// from these (the others go with the keys they are used with); the rest tell whether it was by itself. Its Caps Lock
+/// is not read: it stays this computer's ([`ViewerControl::caps_lock`] says why).
 #[cfg(windows)]
-fn keyboard_modifiers() -> Option<u8> {
+fn keyboard_state() -> Option<(u8, Option<bool>)> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
@@ -454,12 +466,18 @@ fn keyboard_modifiers() -> Option<u8> {
     if down(VK_LWIN) || down(VK_RWIN) {
         mods |= Mods::META;
     }
-    Some(mods)
+    Some((mods, None))
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn keyboard_modifiers() -> Option<u8> {
+fn keyboard_state() -> Option<(u8, Option<bool>)> {
     None
+}
+
+/// Whether `CGEventFlags` have Caps Lock on (`kCGEventFlagMaskAlphaShift`: the lock, not the key being held).
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+fn mac_caps_lock(flags: u64) -> bool {
+    flags & 0x0001_0000 != 0
 }
 
 /// `CGEventFlags` as [`Mods`] bits: Shift, Control, Option (the left one, by its device bit) and Command.
@@ -508,5 +526,14 @@ mod tests {
         assert_eq!(mac_modifier_bits(0x0008_0060), Mods::ALT);
         assert_eq!(mac_modifier_bits(0x001C_0029), Mods::CTRL | Mods::ALT | Mods::META);
         assert_eq!(mac_modifier_bits(0x001E_002B), Mods::SHIFT | Mods::CTRL | Mods::ALT | Mods::META);
+    }
+
+    #[test]
+    fn a_macs_caps_lock_is_its_own_flag() {
+        assert!(!mac_caps_lock(0));
+        assert!(mac_caps_lock(0x0001_0000));
+        assert!(mac_caps_lock(0x001F_0100), "with every modifier and the numeric pad");
+        // Shift, Control, Option, Command and the numeric pad are not it
+        assert!(!mac_caps_lock(0x001E_002B | 0x0020_0000 | 0x0000_0100));
     }
 }
