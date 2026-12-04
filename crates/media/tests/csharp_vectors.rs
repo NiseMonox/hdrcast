@@ -218,13 +218,13 @@ fn the_catalogue_and_the_constants_are_unchanged() {
                 assert_eq!(reasons.map(mpv_log::describe).to_vec(), strings_of(&out));
             }
             Some("observed_properties") => {
-                // two were added for remote control; the first twelve keep their ids
+                // three were added for remote control; the first twelve keep their ids
                 let ours: Vec<Value> = observed::ALL[..12]
                     .iter()
                     .map(|(id, name)| json!([id, name]))
                     .collect();
                 assert_eq!(json!(ours), out);
-                assert_eq!(observed::ALL.len(), 14);
+                assert_eq!(observed::ALL.len(), 15);
             }
             Some("observe_commands") => {
                 assert_eq!(
@@ -491,6 +491,8 @@ fn sender_settings_files_are_read_normalised_and_used_like_the_csharp_did() {
         assert_eq!(ours.as_object_mut().unwrap().shift_remove("endWhenViewersLeave"), Some(json!(true)), "{file}");
         // and 0.3.10's switch that lets viewers ask for a lower bitrate (§8.13): on without the field
         assert_eq!(ours.as_object_mut().unwrap().shift_remove("bitrateRequests"), Some(json!(true)), "{file}");
+        // and 0.3.11's port forwarded by hand (docs/network.md §1.1): none without the field
+        assert_eq!(ours.as_object_mut().unwrap().shift_remove("fixedPort"), Some(json!(0)), "{file}");
         // and 0.3.7's control mode (§11): offered, at its own bitrate and frame rate
         for (key, value) in [("controlMode", json!(true)), ("controlBitrateMbps", json!(30)), ("controlFps", json!(60))] {
             assert_eq!(ours.as_object_mut().unwrap().shift_remove(key), Some(value), "{file}");

@@ -337,6 +337,36 @@ remux 子进程的 `inputbw=5465531`，观众走 `ffmpeg -f data` → 守卫 →
 - [ ] 控制模式的观众也能选，限制的是控制模式的码率（主播日志 `control mode's stream runs at …`），观看模式的观众不受影响。
 - [ ] 一边是 0.3.9：观众是新版本时观看页说"主播的 HdrCast 版本太旧"；主播是新版本时旧观众照常看，正在观看里那一行没有"要求"。
 
+## 19. 手动转发的固定端口（0.3.11；design §8.7，network.zh-CN.md §1.1 第 3 条）
+
+- [ ] **设置 → 网络** 里有 **固定端口**（防火墙那一行照旧只在需要时出现），默认关着，下面一行说"路由器的 UPnP 不好用时：…"。打开后端口是 18652
+      （1024～65535 可改），那一行写"请在路由器里把 UDP 18652 转发到 <本机局域网地址>…"，网络一节下面的说明换成"放行之后，再在路由器里转发好固定端口…"。
+      `sender.json` 里是 `"fixedPort": 18652`，关掉是 0。
+- [ ] 在线、没人在看时打开：几秒内主播日志 `[app] the fixed port is UDP 18652 now: joining the group again on it`，然后
+      `[p2p] fixed port: UDP 18652; the router must forward it to this PC (<局域网地址>) (set up by hand, so UPnP is not asked)`、
+      `[p2p] public IPv4 mapping: <公网地址>:18652`（路由器改了端口时多一行 `… viewers also get <公网地址>:18652, the port forwarded by hand`）；
+      没有 `[p2p] router: …` 行。那一行变成"正在用 UDP 18652 开播…"。再关掉：`[app] the fixed port is off now: …`，又用 UPnP。
+- [ ] 有人在看时改端口或关掉：那一行写"没人在看时改用 UDP …"（关掉时"没人在看时关闭。"），观众不断；观众都停了以后才重新加入组。
+- [ ] 端口被占：先占住 UDP 18652（`python -c "import socket,time; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(('0.0.0.0',18652)); time.sleep(600)"`），
+      再启动 HdrCast：日志 `[p2p] fixed port: UDP 18652 could not be used (…), so this time it is UDP … and the router is asked as usual (UPnP)…`，
+      那一行"UDP 18652 被别的程序占用了，这次开播改用 UDP …（UPnP）"。
+- [ ] 单机回环（见下）主播那份打开固定端口：观众照常连上（观看总是用任意端口）。
+- [ ] 真实网络：路由器里加好转发（UDP 18652 → 本机局域网地址的 18652；先在路由器的 DHCP 设置里固定本机地址；NTT 的家庭网关上是 静的IPマスカレード），
+      请没有 IPv6、路由器会改端口的朋友加入：主播日志 `connected via IPv4 …`。还是连不上时主播日志写
+      `nothing of theirs arrived on UDP 18652: check that the router forwards …`：先看路由器里的转发是不是还指向本机地址。
+
+## 20. 远程控制时共享剪贴板（0.3.12；design §9.3）
+
+- [ ] **设置 → 通用** 最下面有 **远程控制时共享剪贴板**，默认开着；`app.json` 里是 `"clipboardSync": true`。关掉 / 打开时日志
+      `[clipboard] sharing the clipboard while a viewer controls is off` / `… is on`。
+- [ ] 单机回环（见下，两份都是 0.3.12，观众接管控制）：两份共用一个系统剪贴板，所以只看日志：主播在记事本里复制一段文字后，主播日志
+      `[clipboard] shared with <观众>`、`[clipboard] text (N bytes) to <观众>`，观众日志 `[clipboard] text (N bytes) from the host`；之后不来回重复发。
+      观众在别的程序里复制、再点回播放窗口：观众日志 `… to the host`。日志里从不出现复制的内容本身。
+- [ ] 两台电脑（观众是 Windows 或 Mac）：控制着主播时主播复制文字（带中文、emoji）→ 观众那边粘贴出一模一样的；观众在别的程序里复制 → 回到播放窗口后主播粘贴得出来。
+      `Win+Shift+S` 截一块屏，两个方向都能粘贴进画图；一张 4K 截图几秒内到（日志 `a picture (… MB)`）。
+- [ ] 不该传的不传：控制开始前主播剪贴板里已有的；**只看不控** 之后复制的；任一边关掉设置后复制的（另一边日志 `[clipboard] not shared: … has it switched off`）；复制的文件（对方剪贴板不变）。
+- [ ] 一边是 0.3.11：控制照常；新版本那边 5 s 后日志 `[clipboard] not shared: … runs a version without it`。
+
 ## 单机回环（不碰真实群组、路由器和朋友）
 
 开发时在一台电脑上同时跑主播和观众：

@@ -152,6 +152,7 @@ pub fn start(app: &Arc<AppState>, host_id: &str) -> Result<(), Vec<String>> {
             Some(ViewerControlLink::start(
                 Arc::new(move |payload| sender.upgrade().is_some_and(|s| s.viewer.send_side(payload))),
                 app.logger(),
+                Some(app.clipboard_sync.clone()),
             ))
         };
         let sender = weak.clone();

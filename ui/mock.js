@@ -24,12 +24,12 @@ const HWDEC_MODES = [{ id: 0, name: 'auto-safe' }, { id: 1, name: mac ? 'videoto
 const DEVICE = '7KQ2-M9XD-4TPA';
 
 const db = {
-  ui: { language: q.get('lang') || 'auto', theme: q.get('theme') || 'auto' },
+  ui: { language: q.get('lang') || 'auto', theme: q.get('theme') || 'auto', clipboardSync: true },
   sender: {
     outputIndex: 0, outputDeviceName: '\\\\.\\DISPLAY1', outputFriendlyName: 'AW3225QF', fps: 60, scale: 0, hdrMode: 0, cursor: true,
     sdrWhite: 80, encoder: 0, quality: 1, bitrateMbps: 40, gopSeconds: 1, bufferSeconds: 0.25, bFrames: true, lookahead: true, keyframeOnRequest: false,
     audio: true, audioDevice: 'default', audioCodec: 1, audioBitrateKbps: 192, audioExcludeApp: '', maxViewers: 4, uploadMbps: 0, endWhenViewersLeave: true,
-    bitrateRequests: true,
+    bitrateRequests: true, fixedPort: q.has('fixedport') ? 18652 : 0,
     controlMode: true, controlBitrateMbps: 30, controlFps: 60, ffmpegPath: '', settingsVersion: 1,
   },
   receiver: {
@@ -220,6 +220,10 @@ function status() {
       endedUnwatched: db.endedUnwatched,
       controlMode: { offered: !mac && db.sender.controlMode, engine: { state: 'idle', detail: '', fps: null, unavailable: false } },
       bitrate: bitrateView(),
+      fixedPort: db.sender.fixedPort ? {
+        port: db.sender.fixedPort, inUse: mode() !== 'off', taken: false, ipv4Port: mode() === 'off' ? null : db.sender.fixedPort,
+        pending: false, lanIpv4: '192.168.0.10',
+      } : null,
     },
     plan: p,
     watch: {

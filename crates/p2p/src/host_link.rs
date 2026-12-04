@@ -119,6 +119,11 @@ impl HostLink {
         self.inner.core.ipv4_port()
     }
 
+    /// Why the IPv4 socket is not on the port [`LinkAddresses::ipv4_port`] asked for (the system's words).
+    pub fn ipv4_port_error(&self) -> Option<String> {
+        self.inner.core.ipv4_port_error()
+    }
+
     pub fn ipv6_addr(&self) -> Option<SocketAddr> {
         self.inner.core.ipv6_addr()
     }

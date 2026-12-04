@@ -867,7 +867,7 @@ mac   = b64u(HMAC-SHA256(serverKey, METHOD + "\n" + PATH_AND_QUERY + "\n" + ts +
 - IPv6：UDP `connect` 到 `[2001:4860:4860::8888]:53`（不发包）得到出口源地址；Windows 上再换成同一网卡上的**非临时**全球地址
   （SuffixOrigin ≠ Random，DAD Preferred，排除 link-local / ULA / Teredo 2001::/32 / 6to4 2002::/16）。WAN socket **绑在这个具体地址上**，
   否则 Windows 出站会用临时地址，与公布的候选对不上。
-- IPv4：绑 `0.0.0.0`；候选为出口局域网地址（connect `8.8.8.8:53` 取源地址，只对同一局域网有用），以及（可选）经信令服务器 UDP 回显得到的公网映射。
+- IPv4：绑 `0.0.0.0`（任意端口；主播设了固定端口时用它，见下）；候选为出口局域网地址（connect `8.8.8.8:53` 取源地址，只对同一局域网有用），以及（可选）经信令服务器 UDP 回显得到的公网映射。
 - UDP 回显（可选，默认端口 18651）：请求 `"HDRCECHO"` + 16 字节 nonce；回复 `"HDRCECHO"` + nonce + 族（4 或 6，1 字节）+ 端口（大端 2 字节）+ 地址（4 或 16 字节）。
   没回复时写一次日志并重试（主播每分钟一次，直到拿到为止）。观众**每次加入前**都重做一次（0.2.4 起）：NAT 映射可能在两次加入
   之间过期换端口。拿不到时观众的失败提示说 "the host offered no public IPv4 address"，而不是笼统的 "IPv6 only"。
@@ -878,10 +878,18 @@ mac   = b64u(HMAC-SHA256(serverKey, METHOD + "\n" + PATH_AND_QUERY + "\n" + ts +
   就用 0 并确保停止时删除。每 20 min 续租，失败则重新搜索；找不到路由器 / 被拒绝时 60 s 起指数退避重试（最长 15 min），同样的结果只记一次日志。
   停止时 `DeletePortMapping`。成功且路由器外部地址是公网 → `外部地址:外部端口` 作为候选；外部地址是私网 / CGNAT（双重 NAT）→ 不公布，
   状态说明转发帮不上。本机自己就有公网 IPv4 → 不找路由器，直接算"开着"。
+- **手动转发的固定端口**（`P2pHostOptions::fixed_ipv4_port`，`sender.json` 的 `fixedPort`，0.3.11 起）：路由器的 UPnP 用不了时，主播在路由器里
+  手动把一个 UDP 端口转发到本机局域网地址，并在 **设置 → 网络 → 固定端口** 填同一个端口（1024～65535；0 = 不用）。主播的 IPv4 socket
+  绑这个端口：拿到了就不找路由器（不发 SSDP，也不 `AddPortMapping`），回显拿到公网映射后再公布 `公网地址:固定端口`（来源同 UPnP 的
+  "router"；路由器保持端口时它和回显的那个相同，只出现一次）。端口被别的程序占着或被 Windows 保留时（被占先重试 0.5 s，刚关掉的
+  socket 可能还没放开），改绑任意端口、照常走 UPnP，日志写 `fixed port: UDP … could not be used (…)`，设置页也写明。本机看不到这条
+  手动转发，所以 `open4` 只看防火墙；连不上时主播日志说 `nothing of theirs arrived on UDP …: check that the router forwards …`。socket
+  换不了端口：设置改了以后，没人在看、没人在等、也没在直播时，应用重新加入组（`[app] the fixed port is UDP … now`）。只用于主播端：
+  观看总是用任意端口（同一台电脑可以边分享边观看）。
 - **Windows 防火墙**：没有规则时只放行"本程序发过包的地址端口"的回包，对称型 NAT 的来包会被丢掉。界面用 COM `HNetCfg.FwPolicy2`
   只读检查（当前网络配置文件、FirewallEnabled、BlockAllInboundTraffic、指向本 exe 的入站 UDP 规则，阻止规则优先）；
   **Allow…** 以管理员身份运行 `<exe> firewall-allow`（UAC），加入站 UDP 允许规则（所有配置文件，任意端口 / 地址），停用本 exe 的入站阻止规则。
-- 主播"开着"（`open4`）= 路由器转发成功（或本机有公网 IPv4）且防火墙放行。
+- 主播"开着"（`open4`）= 路由器转发成功（或本机有公网 IPv4，或用着手动转发的固定端口）且防火墙放行。
 
 ### 8.8 主播端分发
 
@@ -944,6 +952,8 @@ P2P 层**只搬运、不解释**：不看载荷，也不替它加密或认证。
   按需关键帧是 `K` / `k`。0.3.7 起第三种用途是控制模式（§11.3），标志 `ll`，第一个字节 `V`（画面分片）、`A`（声音）、`R`（请求和报告）、`r`（回答），
   只在 `join` 带 `ll` 的会话里收发（`SideUse::LowLatency`）。这样的会话没有 remux 子进程（`HostLink::add_direct_session`），
   一帧的数据报一次交给链路（`HostLink::send_side_many`）。
+- 跟着 `rc` 一起、只在远程控制的会话里收发的还有两种，用同一把 `controlKey`：切换显示器（§9.2，第一个字节 `D` / `d`，0.3.9 起）
+  和剪贴板（§9.3，`C` / `c`，0.3.12 起）。
 - 旧版本不受影响：C# 0.2.4 读消息时按字段名取值，未知字段忽略；信令服务器只存取 `p` / `m` 两个串，不解析载荷。
   已实测（`crates/p2p/tests/csharp_interop_tests.rs`，把发行版里的 `HdrCastReceiver.exe` / `HdrCastSender.exe` 加载进 PowerShell 5.1 直接驱动它们的
   `ViewerSession` / `P2pHost`）：带 `rc` 的 `live` 记录，0.2.4 观众照常加入并出画面；带 `rc` 的 `join`，0.2.4 主播照常接受并出画面；两个方向都没有任何旁路数据报发出。
@@ -1172,6 +1182,9 @@ answer: "hdrcast/v1/answer-device" gid  sid  t  ok(true|false)  reason  cands  �
   这个段只在主播允许期间启用（拖拽不会拖动播放器窗口：`--window-dragging=no` 一直开着，§3.1）；`Ctrl+Alt+ENTER`（本地切全屏）和 `Ctrl+Alt+O`
   （悬浮窗，§3.3）留给播放器自己，`Esc` 和其余的键都给主播。窗口的关闭按钮不是键，控制时也是停止观看。
 - mpv 报的字符已经带了 Shift（`A`、`!`），修饰键只作为别的键的前缀出现（`Ctrl+c`），单独按 Shift / Ctrl 不会上报。
+  Mac 观众另外自己读系统的修饰键，单独按、按住都能到主播（0.3.12 起，见下面"Mac 的键盘"）。
+- 播放器有没有键盘：观察 mpv 的 `focused` 属性（Windows：窗口的 `WM_SETFOCUS` / `WM_KILLFOCUS`；macOS：mpv 是不是前台程序，`NSApp.isActive`）。
+  用在 Mac 的修饰键和剪贴板（§9.3）上；mpv 没说之前当作没有（Windows 上剪贴板当作有）。
 
 **报文**（旁路通道的载荷）：
 
@@ -1187,6 +1200,8 @@ answer: "hdrcast/v1/answer-device" gid  sid  t  ok(true|false)  reason  cands  �
 - 指针位置取最新；按键、鼠标键、滚轮在收到确认前每 40 ms 重发，主播按序号**只执行一次**。指针移动最多每 8 ms 发一次；没事可说时每 500 ms 发一个心跳
   （让主播知道请求还在，也拿回授权状态）。5 s 没有任何回答 → 界面显示"这位主播没有开放"。
 - 键码：字符键就是 Unicode 码点；命名键（Enter、方向键、F1–F12、小键盘…）排在 0x110000 之后（`crates/control/src/keys.rs`，只增不改）。
+  单独的修饰键（0.3.12 起，Mac 观众）是 0x120000 + 修饰键位（Ctrl 0x120002、Alt 0x120004、Meta 0x120008），键下 / 键上，
+  参数 1 表示"不是用户松开的，是观众替他松开的"（播放器失去了键盘）。0.3.11 及以前的主播不认识这些键码，跳过，和以前一样。
 
 **主播端执行**（`HostControl` + `Injector`）：
 
@@ -1198,8 +1213,20 @@ answer: "hdrcast/v1/answer-device" gid  sid  t  ok(true|false)  reason  cands  �
   `Control` 报成 `Ctrl`。Mac 观众在标志的 bit1 说明这是 Mac 的键盘，不是 Mac 的主播就把 `Command` 当 `Ctrl`、`Control` 当 Win 键
   （`Command+C` / `Command+V` 复制粘贴，`Control+D` 显示桌面），`Option` 仍是 `Alt`；Mac 主播原样（`Command` 还是 `Command`）。0.3.8 及以前的主播
   只看 bit0，照旧把 `Command` 当 Win 键（也就是 Parsec 不打开这个开关时的样子）。Mac 上 mpv 的菜单快捷键关掉了（§3.1），`Command` 组合才到得了这里。
-  到不了主播的：macOS 自己先拿走的组合（`Command+Tab`、`Command+Space`、`Control+方向键` 切换 Space、截屏键）和单独按下的修饰键
-  （单按 `Control` 开开始菜单、单按 `Shift` 切中英文）：mpv 不报单独的修饰键。要这些得在观众端监听键盘事件（Parsec 的"沉浸模式"，要辅助功能授权），没有做。
+- **Mac 观众的修饰键本身**（0.3.12 起）。mpv 不报单独的修饰键，所以 0.3.11 及以前 Mac 上单按、按住 `Command`、`Option`、`Control` 在主播那边都没反应
+  （单按 `Control` 开不了开始菜单；按住 `Option` 连按 `Tab`，Alt+Tab 的切换界面停不住）。现在播放器有键盘时，Mac 观众每次轮询（几毫秒一次）读系统的修饰键状态
+  （`CGEventSourceFlagsState(HIDSystemState)`：`Control`、`Command` 和**左** `Option`；右 `Option` 在 mpv 里是 AltGr，用来打特殊字符，不当 Alt），
+  变了就发一个单独修饰键的键下 / 键上（上面的键码）。主播照着按住、松开（换成主播的键：`Command` → Ctrl、`Control` → Win），所有键都抬起后仍按住它们，直到观众松开。
+  - 和 mpv 报的键对齐：mpv 报来一个带修饰键的键（`Meta+c`）而读数还没显示这个修饰键时，先补发修饰键再发这个键；之后 30 ms 内不让读数把它改回去（系统的读数可能落后一点），
+    所以主播那边两者从不打架，也不会按两次。
+  - 播放器拿到键盘时已经按着的修饰键不算（从别处 `Command+Tab` 切回来、从别的 Space `Control+方向键` 过来），松开后下次按下才算。
+  - 播放器失去键盘时还按着的，观众替用户松开并标上参数 1；会话结束、收回控制、观众 1.5 s 没消息时主播自己松开的也一样。这样松开的 Win / Alt 如果期间没按过别的键，
+    主播在 Windows 上先点一下 Ctrl 再松开（AutoHotkey 的做法），免得单独的 Win 打开开始菜单、单独的 Alt 激活窗口的菜单栏；用户自己单按、松开的照常起作用。Mac 主播不需要。
+  - 系统从没显示过任何修饰键被按着（比如读不到），就一直不发，键照旧只带前缀；带修饰键的键来了几次读数仍是空的，日志说一句
+    `[control] macOS does not say which of Command, Option and Control are held: they reach the host only together with another key`；
+    第一次读到时说 `[control] this Mac's Command, Option and Control keys reach the host by themselves too`。
+  - 还是到不了主播的：macOS 自己先拿走的组合（`Command+Tab`、`Command+Space`、`Control+方向键` 切换 Space、截屏键），要这些得在观众端拦截键盘事件
+    （Parsec 的"沉浸模式"，要辅助功能授权），没有做；单独的 `Shift`（mpv 把 Shift 并进字符里报，单按 `Shift` 切中英文不行）。Windows 观众不变（Win 键、`Alt+Tab` 在本机就被系统拿走了）。
 - **指针在哪块显示器上**（`ControlHub`）：两路流（观看的、控制模式的 §11）启动时都把采集的显示器（引擎认的名字，如 `\\.\DISPLAY2`）告诉它，
   它查出这块显示器的矩形，之后放进来的会话都按它换算。0.3.7 的控制模式漏了这一步（0.3.8 修好）：只开控制模式时指针一直落在默认的 (0,0) 1920×1080 上，
   在左上角的 4K 屏上只走到观众所指位置的一半，离左上角越远偏得越多。有会话时每秒按名字重查一次矩形（分辨率和排列会变，Sunshine、Parsec
@@ -1284,6 +1311,48 @@ answer: "hdrcast/v1/answer-device" gid  sid  t  ok(true|false)  reason  cands  �
   回答之后悬浮窗写"正在切换…"，直到主播分享的就是它（主播重启采集要一两秒，最多等 8 s），被拒绝就马上不等了。同一个选择主播只做一次。
 - 兼容：0.3.8 及以前的主播从不发列表，悬浮窗里就没有这一栏；旧观众打不开 'D'（不是它两个方向里的报文），直接丢掉。
 
+### 9.3 剪贴板（0.3.12 起）
+
+像 Parsec、远程桌面那样：观众控制着主播时，在任一边复制的文字和图片，另一边都能粘贴。`crates/control/src/clipboard.rs` 负责搬运（`ClipPeer`），
+`app/src/clipboard_sync.rs` 看着本机的剪贴板（一个 `ClipboardSync` 线程；每个会话一个 `ClipLink`，主播每个观众一个），`app/src/clipboard.rs` 读写。
+设置 → 通用 → **远程控制时共享剪贴板**（`app.json` 的 `clipboardSync`，默认开）；两边都开着才传。
+
+- **什么时候读、读谁的**。只在观众被授予控制期间。每 150 ms 看一次剪贴板的变更计数（Windows `GetClipboardSequenceNumber`，macOS `NSPasteboard.changeCount`；
+  看计数不读内容），计数变了、并且有一边能拿时才读内容：
+  - 主播：控制开始那一刻剪贴板里已经有的不发（记下那时的计数），之后复制的都发给控制它的观众。
+  - 观众：只在播放器有键盘时读（mpv 的 `focused`，§9）。在别的程序里复制的东西，回到播放器时才发过去，一直不回去就不发；控制开始时剪贴板里的，播放器有键盘就发。
+  - 读什么：有文字就取文字（UTF-8；富文本只取纯文本），没有就取图片：macOS 上有 PNG 就原样拿（截屏、浏览器放的就是 PNG），其余取系统的位图（arboard：
+    Windows 的 PNG / DIB，macOS 的 TIFF）编码成 PNG（快速压缩）。文件和其他类型不传，对方保留原来的。不超过 16 MB（文字的字节数 / PNG 的大小），
+    图片的 RGBA 不超过 160 MB（5K 屏 59 MB），超了日志说一句、不传。
+  - 收到的：文字原样，图片解码成 RGBA 后以系统自己的图片格式写进剪贴板，所有程序都能粘贴；写的时候本机的设置必须开着。
+  - 不回传：每份内容记着从哪条连接来（观众的连接号在重连后不变）和指纹，从那条连接来的不再发回去；同样的内容再复制一次也不重发。只有最新的有意义：
+    新内容替换还在路上的旧内容。
+- **报文**（旁路通道）：和远程控制同一把 `controlKey`、同样的密封，方向字节换成种类 `'C'`（主播→观众）/ `'c'`（观众→主播），nonce 不会和别的重复。
+  明文（每条开头是版本 1，然后是类型；多字节整数大端）：
+
+```
+hello  1 | 1 | flags u8（bit0 = 这一边同步剪贴板，即设置开着）
+chunk  1 | 2 | serial u32 | format u8（1 文字，2 PNG）| 总长 u32 | 块号 u32 | 1152 字节（最后一块可以更少）
+ack    1 | 3 | serial u32 | 这之前的块都到了 u32 | 之后 64 块的位图 u64（bit k = 那个数 + 1 + k 到了）
+```
+
+- **传输**：1152 字节一块（旁路通道载荷 1200 − 密封 25 − 块头 15）；最多 32 块在途，最多每 500 µs 一块（约 2.3 MB/s，大图不挤掉画面）；
+  重传超时按往返时间估（开始 250 ms，40 ms～1 s，超时就翻倍）；一块的确认被后面的块超过（超过 max(往返/4, 5 ms)）就马上重发；10 s 一块都没确认就放弃
+  （日志 `[clipboard] <对方> stopped taking a clip of N bytes: given up`）。收方每收到一块就（合并着）回 ack；整份到齐后，同一 serial 的块再来也回"都到了"。
+  块会互相超越，所以这两个种类的通道带 128 个计数的重放窗口（每个计数只开一次）；远程控制和显示器的报文仍然要计数严格递增。
+- **hello**：每秒一个，设置一变马上一个。收到对方的 hello 之前什么都不发，只发 hello：0.3.11 及以前的对端打不开 `C` / `c`（不是它认识的种类），直接丢，
+  从不回 hello，所以永远收不到内容。控制结束时两边都丢掉在路上的，下次控制重新等 hello。
+- **日志**只说多大，不写内容：`[clipboard] shared with <对方>`、`[clipboard] text (12 bytes) to the host`、`[clipboard] a picture (1.3 MB) from <观众>`；
+  `[clipboard] not shared: <对方> has it switched off`；5 s 没听到 hello：`[clipboard] not shared: <对方> runs a version without it`；
+  读不出来：`[clipboard] what was copied on this computer is not shared: <原因>`。
+- **macOS 的剪贴板隐私**：macOS 15.4 起有一项预览功能，程序不经用户粘贴就读别的程序复制的内容时，系统先问用户（`NSPasteboard.accessBehavior`，
+  英文界面叫 "Paste from Other Apps"），以后的版本可能默认打开。看变更计数和类型列表不会问，读内容会。
+  所以 Mac 上只在计数变了、而且这一边可以发时才读，先看类型再只读需要的那一种；观众端只在播放器有键盘时读。用户拒绝了，这台 Mac 复制的就传不过去（收到的照样能写进来）。
+  测试时可以 `tccutil reset Pasteboard` 重置。
+- **没验证过**：真的系统剪贴板上的读写，两个系统都没试（测试不碰用户的剪贴板）：Windows 上文字走的是邀请检测（§2.7）用了很久的 arboard，图片是新的；
+  Mac 只做过 aarch64-apple-darwin 的类型检查，macOS 会不会问、问了之后什么样也没见过。见 windows-checklist §20、macos-checklist §19。
+  有单元测试的：传输协议（丢包、乱序、大图、旧版本、设置关着）、PNG 的编码解码、两边的同步逻辑（假的剪贴板：两边互相粘贴、观众失去键盘时不读、设置关着或没有控制时什么都不动）。
+
 ## 10. macOS（0.3.0 起；Mac 版在 `fix/macos-first-run` 分支，观看已在真机上验证）
 
 | Windows | macOS |
@@ -1300,7 +1369,8 @@ answer: "hdrcast/v1/answer-device" gid  sid  t  ok(true|false)  reason  cands  �
 | Windows 防火墙规则 + **放行…** | 没有对应物（界面不显示这一栏）；UPnP 照做 |
 | 稳定 IPv6 地址：`GetAdaptersAddresses` 的 SuffixOrigin / DAD 状态 | `getifaddrs` + `SIOCGIFAFLAG_IN6`（跳过 temporary / deprecated） |
 | `SendInput` | Quartz 事件（`CGEventPost`），需要"辅助功能"授权；字符键按 US 键位表给键码，表里没有的当 Unicode 文本；双击靠自己数点击次数 |
-| 观众的 `Ctrl`、Win 键 | Mac 观众：`Command` 当 `Ctrl`、`Control` 当 Win 键（主播不是 Mac 时，0.3.9 起，§9）；mpv 的菜单快捷键关掉（`--macos-menu-shortcuts=no`） |
+| 观众的 `Ctrl`、Win 键 | Mac 观众：`Command` 当 `Ctrl`、`Control` 当 Win 键（主播不是 Mac 时，0.3.9 起，§9）；mpv 的菜单快捷键关掉（`--macos-menu-shortcuts=no`）。单独的修饰键：播放器有键盘时读 `CGEventSourceFlagsState(HIDSystemState)`（0.3.12 起，§9） |
+| 剪贴板：`GetClipboardSequenceNumber` + arboard | `NSPasteboard.changeCount` + 类型列表，PNG 原样读；读内容可能被系统问用户（macOS 15.4 起的预览功能，§9.3） |
 | 悬浮窗：`EnumWindows` 找 mpv 的窗口，切到别的程序就藏起来 | `CGWindowListCopyWindowInfo` 找 mpv 的窗口，别的程序的窗口压到悬浮窗时藏起来；mpv 用 `--native-fs=no` 在同一个 Space 里全屏（0.3.9 起，§3.3） |
 | 剪贴板里有邀请时自动提示 | 不做（macOS 会向用户报告每一次读剪贴板）；用 **我有邀请码** / **粘贴邀请码** |
 | Mica | 侧边栏毛玻璃（`NSVisualEffectView`），系统的红黄绿按钮 |
@@ -1308,7 +1378,8 @@ answer: "hdrcast/v1/answer-device" gid  sid  t  ok(true|false)  reason  cands  �
 | 登录时启动：`HKCU\…\Run` 的 `HdrCast` 值，任务管理器能关 | `~/Library/LaunchAgents/app.hdrcast.login.plist`：`ProgramArguments` = 程序本身 + `--background`，`RunAtLoad`，`LimitLoadToSessionType` = Aqua，`ProcessType` = Interactive。只写 / 删文件，不 `launchctl load`（会马上再启动一份）也不 `bootout`（会结束登录时启动的那一份），下次登录生效。开关的状态 = 文件存在且指向这个程序；在"系统设置 → 通用 → 登录项"里被关掉的读不到。程序在 App Translocation 的临时路径里（从"下载"直接打开的）时拒绝，请先拖进"应用程序" |
 | 只运行一个：`instance.lock` | 同一套（`flock`）。从访达 / 程序坞打开时 LaunchServices 本来就只开一个，会把已经在运行的那个叫到前面（`Reopen`） |
 
-权限：开播要"屏幕与系统音频录制"（第一次开播时系统弹框，允许后要重开应用）；当主播被远程控制要"辅助功能"。
+权限：开播要"屏幕与系统音频录制"（第一次开播时系统弹框，允许后要重开应用）；当主播被远程控制要"辅助功能"；
+共享剪贴板时 macOS 可能问能不能读别的程序复制的内容（§9.3）。
 
 ## 11. 控制模式：为远程控制的超低延迟（0.3.7 起）
 

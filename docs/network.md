@@ -36,7 +36,7 @@ path ⇄ ViewerLink ⇄ mpv (127.0.0.1).
   sends from a temporary address by default, but temporary addresses change every day, and the address the packets come
   from has to be the one that was advertised, so the socket is bound to the stable address. For IPv4: the LAN address
   (for people on the same network), the public mapping learned from the signaling server's UDP echo, and the port the
-  router forwards with UPnP (§1.1).
+  router forwards, with UPnP or by hand (§1.1).
 - **Learned addresses**: when the other side's packets arrive from an address and port it never advertised (a symmetric
   NAT opens a new port for every destination), that address becomes a punch target too: the other side's NAT opened
   exactly that hole for us, so packets sent there get in.
@@ -65,7 +65,7 @@ path ⇄ ViewerLink ⇄ mpv (127.0.0.1).
 |---|---|---|
 | IPv6 | Simplest when both sides have it: then nothing below matters | Same |
 | Public IPv4 | Without IPv6, at least one side's router needs a public IPv4 address (not 10.x / 100.64-127.x / 172.16-31.x / 192.168.x) | Same |
-| Port forwarding on the router | Nothing to do by hand: while HdrCast is online or live, it forwards its own IPv4 port with UPnP, and deletes the forward when it stops (the router needs UPnP on, which most have by default) | Same (while watching) |
+| Port forwarding on the router | Nothing to do by hand: while HdrCast is online or live, it forwards its own IPv4 port with UPnP, and deletes the forward when it stops (the router needs UPnP on, which most have by default). When the router's UPnP does not work, forward one port by hand and set it as the **Fixed port** (below) | Same (while watching; no fixed port) |
 | Windows Firewall | Click **Allow…** when the **Firewall** line in the app offers it (Windows asks for administrator approval once; updates unzipped over the same `HdrCast` folder keep it, a copy in another folder needs another click; not needed on macOS) | Same (only matters when the sharer is behind a symmetric NAT) |
 | Upload | bitrate × viewers × 1.25-1.5 (§7) | Very little (only acknowledgements) |
 | Download | Very little | bitrate × 1.3 |
@@ -89,6 +89,20 @@ A side without IPv6 can only use IPv4, and that needs:
      reached the sharer from :20834. With only the firewall rule on the sharer's side, not a single packet arrived at the
      network adapter (the router dropped them all); once the router's UPnP forward was in place, it connected in under a
      second.
+3. **A fixed port, forwarded by hand (0.3.11)**, for a sharer whose router's UPnP is off or does not work (the log keeps
+   saying `[p2p] router: could not forward UDP …`). Routers can also stop answering UPnP after a firmware update.
+   - In the router, forward one UDP port (say 18652) to this computer's LAN address (the setting is called port
+     forwarding, virtual server, or static NAT; on NTT home gateways 静的IPマスカレード). Give this computer a fixed LAN
+     address in the router's DHCP settings first, or the forward points at nothing once the address changes.
+   - In HdrCast: **Settings → Network → Fixed port**, on, with the same port. Sharing then uses this port, does not ask
+     the router, and advertises the public IPv4 address with this port. The line under the setting says which LAN address
+     the forward must point at, and whether the port is in use.
+   - HdrCast cannot see a forward made by hand: it counts the port as open, and only the firewall rule can close it. When
+     a friend still gets nothing through, the sharer's log says `nothing of theirs arrived on UDP …: check that the
+     router forwards …`.
+   - Another port takes effect once nobody is watching or waiting (HdrCast joins the group again). If another program
+     has the port, or Windows reserves it (`netsh int ipv4 show excludedportrange protocol=udp`), sharing uses any free
+     port with UPnP until another port is chosen. Watching always uses any free port.
 
 ### 1.2 What the messages say when it does not connect
 
@@ -103,9 +117,10 @@ breaks), and they call the sharer "the host".
 | …did not get through: the host's PC only takes IPv4 from routers that keep ports… | The sharer's IPv4 is not open (no router forward, or no firewall rule), and this computer's router most likely is a symmetric NAT: ask the sharer to click **Allow…** and to check that UPnP is on in their router; or turn IPv6 on here |
 | …did not get through although the host takes IPv4 from any port… | The sharer's side is open, yet the packets do not arrive: a VPN / proxy / accelerator on this computer (Clash TUN, UU and the like) takes the UDP. Turn it off, or let HdrCast bypass it |
 | Panel on the sharer's **Share** page: `IPv4 closed to routers that change ports: …` | The sharer's IPv4 is not open, and after the colon it says what is missing: `no router forward (UPnP)` → turn UPnP on in the router; `no firewall rule (click Allow)` → click **Allow…**; `router behind another NAT` → there is another NAT outside the router (an ONT in router mode, or carrier-grade NAT), and forwarding cannot help |
-| Log: `[p2p] router: could not forward UDP …` | UPnP is off in the router, or the router refused the forward: the reason follows the dash (a refusal quotes the router's error code). HdrCast tries again after a minute, then less often; once UPnP is on there is no need to restart HdrCast |
+| Log: `[p2p] router: could not forward UDP …` | UPnP is off in the router, or the router refused the forward: the reason follows the dash (a refusal quotes the router's error code). HdrCast tries again after a minute, then less often; once UPnP is on there is no need to restart HdrCast. If UPnP cannot be made to work, forward a port by hand (§1.1 point 3) |
+| Log: `[p2p] fixed port: UDP … could not be used (…)` | Another program has that port, or Windows reserves it: pick another one under **Settings → Network → Fixed port**. Until then sharing uses any free port, with UPnP |
 | Sharer's log: `connected via IPv4 … (a port their router picked for this PC …)` | The other side is behind a symmetric NAT and got in through the IPv4 port this side opened: all is well |
-| Sharer's log: `left (could not connect: no candidate answered; …)` | Not a single packet from the other side arrived. After the semicolon comes the likely reason: if this side's IPv4 is open, something on their side takes the UDP; if not, open it first as the message says |
+| Sharer's log: `left (could not connect: no candidate answered; …)` | Not a single packet from the other side arrived. After the semicolon comes the likely reason: if this side's IPv4 is open, something on their side takes the UDP; if not, open it first as the message says. With a fixed port it says `nothing of theirs arrived on UDP …`: check the forward in the router (does it still point at this computer's LAN address?) before blaming their side |
 | The host's PC has no IPv6 internet connection… | The sharer has no IPv6: they turn it on as in §2 |
 | Neither side has IPv6… | Neither side has IPv6, and IPv4 did not get through either: at least one side needs IPv6 |
 | Panel on the sharer's **Share** page: `no public IPv4 found`; log: `public IPv4 check: no answer…` | The signaling server's UDP 18651 does not answer: open it in the Tencent Cloud security group (§6). The sharer tries again every minute and the viewer before every join, so nobody has to restart once it is open |
@@ -235,7 +250,8 @@ bitrate to expect** (100 Mbps by default; larger is safer, it only costs memory)
   - **Router**: HdrCast forwards its current IPv4 port to this computer with UPnP by itself. The lease is 1 hour,
     renewed every 20 minutes while HdrCast is online, live or watching, and the forward is deleted when it stops; if
     HdrCast crashes, the forward runs out by itself within the hour. In the log these are the `[p2p] router: …` lines.
-    UPnP has to be on in the router settings (it is by default on most).
+    UPnP has to be on in the router settings (it is by default on most). Without UPnP: a fixed port forwarded by hand
+    (§1.1 point 3).
   - **Windows Firewall**: click **Allow…** when the **Firewall** line offers it (on the **Share** page, at the top
     while it is missing and under **Viewers** otherwise, and in **Settings → Network**). After the Windows UAC prompt there is an inbound rule "HdrCast": only
     for this exe, only UDP, for every network type (the two rules of 0.2, "HdrCast Sender" and "HdrCast Receiver", can

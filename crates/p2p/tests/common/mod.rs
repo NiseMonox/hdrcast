@@ -139,6 +139,7 @@ pub fn loopback(v6: &Arc<StatefulFirewall>, v4: &Arc<StatefulFirewall>) -> LinkA
     LinkAddresses {
         ipv6: has_ipv6_loopback().then_some(Ipv6Addr::LOCALHOST),
         ipv4_bind: Some(Ipv4Addr::LOCALHOST),
+        ipv4_port: 0,
         ipv4_advertise: None,
         filter_v6: Some(v6.clone()),
         filter_v4: Some(v4.clone()),

@@ -123,6 +123,8 @@ fn a_sender_file_written_by_0_2_4_is_read_whole() {
         end_when_viewers_leave: true,
         // and lets viewers ask for a lower bitrate
         bitrate_requests: true,
+        // and has no port forwarded by hand
+        fixed_port: 0,
         // and offers control mode, at its own defaults
         control_mode: true,
         control_bitrate_mbps: SenderSettings::DEFAULT_CONTROL_BITRATE_MBPS,
@@ -160,6 +162,23 @@ fn the_old_default_keyframe_interval_and_buffer_become_todays_once() {
     assert_eq!(load("{}").gop_seconds, 1.0);
     // the buffer may go down to a quarter of a second now (0.5 s before)
     assert_eq!(load(r#"{"bufferSeconds":0.1,"settingsVersion":1}"#).buffer_seconds, 0.25);
+}
+
+#[test]
+fn a_fixed_port_is_1024_to_65535_and_anything_else_means_none() {
+    let dir = TempDir::new("sender-fixed-port");
+    let path = dir.file(SenderSettings::FILE_NAME);
+    let load = |text: &str| {
+        std::fs::write(&path, text).unwrap();
+        SenderSettings::load(&path).fixed_port
+    };
+    assert_eq!(SenderSettings::default().fixed_port, 0);
+    for port in [1024, 18652, 65535] {
+        assert_eq!(load(&format!(r#"{{"fixedPort":{port}}}"#)), port);
+    }
+    for wrong in [0, 80, 1023, -1, 65536, 100_000] {
+        assert_eq!(load(&format!(r#"{{"fixedPort":{wrong}}}"#)), 0, "{wrong}");
+    }
 }
 
 #[test]
@@ -201,14 +220,16 @@ fn the_field_names_and_their_order_are_the_data_member_names() {
     let mut expected = keys(&csharp);
     let (keyframes, version) = ("keyframeOnRequest".to_string(), "settingsVersion".to_string());
     let (end, requests) = ("endWhenViewersLeave".to_string(), "bitrateRequests".to_string());
+    let fixed_port = "fixedPort".to_string();
     let control = ["controlMode".to_string(), "controlBitrateMbps".to_string(), "controlFps".to_string()];
     let after = expected.iter().position(|k| *k == "lookahead").unwrap() + 1;
     expected.insert(after, &keyframes);
     let after = expected.iter().position(|k| *k == "uploadMbps").unwrap() + 1;
     expected.insert(after, &end);
     expected.insert(after + 1, &requests);
+    expected.insert(after + 2, &fixed_port);
     for (i, key) in control.iter().enumerate() {
-        expected.insert(after + 2 + i, key);
+        expected.insert(after + 3 + i, key);
     }
     expected.push(&version);
     assert_eq!(keys(&sender), expected);
@@ -240,6 +261,7 @@ fn the_field_names_and_their_order_are_the_data_member_names() {
             "uploadMbps",
             "endWhenViewersLeave",
             "bitrateRequests",
+            "fixedPort",
             "controlMode",
             "controlBitrateMbps",
             "controlFps",
@@ -311,7 +333,7 @@ fn enums_are_written_as_their_numbers() {
             "cursor": true, "sdrWhite": 80.0, "encoder": 0, "quality": 1, "bitrateMbps": 40, "gopSeconds": 1.0,
             "bufferSeconds": 0.25, "bFrames": true, "lookahead": true, "keyframeOnRequest": false, "audio": true, "audioDevice": "default",
             "audioCodec": 1, "audioBitrateKbps": 192, "audioExcludeApp": "", "maxViewers": 4, "uploadMbps": 0,
-            "endWhenViewersLeave": true, "bitrateRequests": true, "controlMode": true, "controlBitrateMbps": 30, "controlFps": 60, "ffmpegPath": "",
+            "endWhenViewersLeave": true, "bitrateRequests": true, "fixedPort": 0, "controlMode": true, "controlBitrateMbps": 30, "controlFps": 60, "ffmpegPath": "",
             "settingsVersion": 1
         })
     );

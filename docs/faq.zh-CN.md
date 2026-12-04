@@ -8,7 +8,7 @@
 
 - **"This PC has no IPv6…" / "The host's PC has no IPv6…"**：哪一方没有 IPv6，就在哪一方的路由器里打开（[network.zh-CN.md](network.zh-CN.md) §2）；<https://test-ipv6.com> 可以自查。手机热点通常自带 IPv6，可以拿来快速试一下。
 - **"Both sides have IPv6 but the path is blocked"**：关掉 VPN 和游戏加速器；路由器里有"IPv6 防火墙：阻止所有入站"之类的严格选项的话，改回默认。
-- **"…the host's PC only takes IPv4 from routers that keep ports…"**：观众的路由器每个目的地换一个端口，而主播那边没开放。主播在 **防火墙** 一栏点 **放行…**，并确认自己路由器的 UPnP 开着（分享期间，主播 **开播** 页的面板会写明缺什么）。**"…although the host takes IPv4 from any port…"**：观众这边的 VPN、代理或游戏加速器截走了 UDP。
+- **"…the host's PC only takes IPv4 from routers that keep ports…"**：观众的路由器每个目的地换一个端口，而主播那边没开放。主播在 **防火墙** 一栏点 **放行…**，并确认自己路由器的 UPnP 开着（分享期间，主播 **开播** 页的面板会写明缺什么）；路由器的 UPnP 不好用时，手动转发一个端口（**设置 → 网络 → 固定端口**，network.zh-CN.md §1.1）。**"…although the host takes IPv4 from any port…"**：观众这边的 VPN、代理或游戏加速器截走了 UDP。
 - **"Not live right now"**：对方电脑上的 HdrCast 没在运行（或者那边关了 **开放连接**）；列表每 10 s 刷新一次。**"… is full"**：达到了主播的 **同时观看人数**。
 - **等待同意，"等待 … 同意你连接…"**：主播要先同意（在 **谁可以连接** 里，你这台电脑是 **询问我**），或者对方电脑还在启动采集。**"… did not let you in"**：对方拒绝了、把你的电脑设成了 **禁止**，或者刚把你断开（这时一分钟内连不回去）。**"Nobody at … answered your request"**：50 s 内没有人点 **允许**。
 - **想在任何地方用自己的另一台电脑**：在那台电脑上 **开播 → 谁可以连接 → 添加电脑…** → 选这台 → **我的电脑**（先核对设备码）。之后那边什么都不用点；再在那台电脑上打开 **设置 → 通用 → 登录时自动启动 HdrCast**，每次重启后它都会在线。

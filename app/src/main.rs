@@ -5,6 +5,7 @@ mod autostart;
 mod bitrate_host;
 mod bitrate_viewer;
 mod clipboard;
+mod clipboard_sync;
 mod commands;
 mod control_host;
 mod control_viewer;

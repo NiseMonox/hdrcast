@@ -85,7 +85,8 @@
 
 **观众这边**：主播允许你自动控制时，连上就是控制状态，播放窗口里的鼠标和键盘会发到主播电脑（`Ctrl + Alt + Enter` 切全屏和 `Ctrl + Alt + O` 悬浮窗留给本地播放器）。点 **只看不控** 交还，再点 **接管控制** 拿回来；主播设成"询问我"时点 **请求控制**，等主播同意。主播随时可以 **收回** 控制或 **断开** 你（被断开后一分钟内连不回去）。
 
-- Mac 上，主播是 Windows 时 `Command` 当 `Ctrl` 用、`Control` 当 Win 键用（`Command + C` 就是复制），和 Parsec 打开 "Swap Command and Ctrl" 一样；`Option` 是 `Alt`（双方都要 0.3.9；旧版主播把 `Command` 当 Win 键）。macOS 自己先拿走的快捷键（`Command + Tab`、`Command + 空格`、`Control + 方向键`）和单独按下的 `Control`、`Shift` 这类键到不了主播。
+- Mac 上，主播是 Windows 时 `Command` 当 `Ctrl` 用、`Control` 当 Win 键用（`Command + C` 就是复制），和 Parsec 打开 "Swap Command and Ctrl" 一样；`Option` 是 `Alt`（双方都要 0.3.9；旧版主播把 `Command` 当 Win 键）。双方都是 0.3.12 起，`Command`、`Option`、`Control` 单独按、按住也有用（单按 `Control` 开开始菜单，按住 `Option` 连按 `Tab` 能停在切换窗口的界面上）。macOS 自己先拿走的快捷键（`Command + Tab`、`Command + 空格`、`Control + 方向键`）和单独按下的 `Shift` 到不了主播。
+- **这边复制、那边粘贴**（双方都要 0.3.12）：控制着对方时，在任一台电脑上复制的文字和图片，在另一台上都能粘贴（最大 16 MB；不传文件）。你在自己电脑的其他程序里复制的，回到播放窗口时才发过去；你接管控制之前主播剪贴板里已有的不发。两台电脑都要打开 **设置 → 远程控制时共享剪贴板**（默认开着）。macOS 可能会询问是否允许 HdrCast 粘贴来自其他 App 的内容：请允许，否则 Mac 上复制的内容传不过去。
 - 要操作对方的电脑，用 **控制模式** 连接（见下）：画面只晚几十毫秒，而不是观看时的几秒。观看模式保留 SRT 延迟和播放器缓冲，适合看，用来操作电脑会觉得慢。还没有相对鼠标（抓鼠标的游戏不行）。
 - Mac 当主播时，需要在"系统设置 → 隐私与安全性 → 辅助功能"里允许 HdrCast。Windows 上，以管理员身份运行的程序的窗口不接受注入的输入；在当主播的那台电脑上打开 **设置 → 控制以管理员身份运行的程序** 即可（Windows 会请求一次确认，详见 [FAQ](docs/faq.zh-CN.md)）。
 - 主播是 0.2.4 时没有远程控制；主播是 0.3.0 时没有设备码和"在线"，用它自己的「关闭 / 询问我 / 允许」。
@@ -107,7 +108,7 @@
 | 提示 | 怎么办 |
 |---|---|
 | This PC has no IPv6 internet connection | 在路由器里打开 IPv6，或者找运营商；test-ipv6.com 可以看状态。如果后面还有 *the host offered no public IPv4 address*，说明根本没试 IPv4：告诉信令服务器的维护者它的 UDP 18651 端口没开。 |
-| … the host's PC only takes IPv4 from routers that keep ports … | 你的路由器会换端口，而主播那边没开放：请主播点防火墙旁边的 **放行…**，并确认他们路由器的 UPnP 是开着的。或者打开 IPv6。 |
+| … the host's PC only takes IPv4 from routers that keep ports … | 你的路由器会换端口，而主播那边没开放：请主播点防火墙旁边的 **放行…**，并确认他们路由器的 UPnP 是开着的（路由器的 UPnP 不好用时：手动转发一个端口，**设置 → 网络 → 固定端口**）。或者打开 IPv6。 |
 | … although the host takes IPv4 from any port … | 你电脑上有东西拦了 UDP：VPN、代理或游戏加速器（Clash TUN、UU 等）。关掉它，或者让 HdrCast 绕过它。 |
 | The host's PC has no IPv6 internet connection | 主播那边需要 IPv6（同样的办法，在他们那边做）。 |
 | Neither side has IPv6 … | 至少一方需要 IPv6；后半句说明了 IPv4 为什么没通。 |

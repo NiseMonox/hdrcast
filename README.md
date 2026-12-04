@@ -189,8 +189,14 @@ you cannot connect again for a minute).
 
 - On a Mac, `Command` acts as `Ctrl` on a Windows sharer and `Control` as the Windows key (`Command + C` copies), as with
   Parsec's *Swap Command and Ctrl*; `Option` is `Alt` (0.3.9 on both sides; an older sharer takes `Command` as the Windows
-  key). Shortcuts macOS keeps for itself (`Command + Tab`, `Command + Space`, `Control + arrows`) and a key such as
-  `Control` or `Shift` pressed on its own do not reach the sharer.
+  key). From 0.3.12 on both sides, `Command`, `Option` and `Control` also work pressed or held on their own (`Control`
+  opens the Start menu, `Option` held over `Tab` keeps the window switcher open). Shortcuts macOS keeps for itself
+  (`Command + Tab`, `Command + Space`, `Control + arrows`) and `Shift` on its own do not reach the sharer.
+- **Copy on one computer, paste on the other** (0.3.12 on both sides): while you control a computer, text and pictures
+  copied on either one can be pasted on the other (up to 16 MB; files are not carried). What you copy in other programs on
+  your own computer is sent when you go back to the player window; what the sharer had copied before you took control is
+  not. Both computers need **Settings → Share the clipboard during remote control** on (it is by default). macOS may ask
+  whether HdrCast can paste from other apps: allow it, or what you copy on the Mac stays there.
 - To use the other computer, connect in **Control mode** (below): the picture is tens of milliseconds behind instead of
   the seconds of watching. Watching keeps the SRT delay and the player buffer, which is right for watching and feels slow
   for using a computer. There is no relative mouse yet (games that capture the mouse do not work).
@@ -232,7 +238,7 @@ The panel on the Watch page says what happened. The usual ones:
 | Message | What to do |
 |---|---|
 | This PC has no IPv6 internet connection | Turn IPv6 on in your router, or ask your ISP; test-ipv6.com shows the state. If it adds *the host offered no public IPv4 address*, IPv4 was never tried: tell whoever runs the signaling server that its UDP port 18651 is closed. |
-| … the host's PC only takes IPv4 from routers that keep ports … | Your router changes ports and the sharer's side is closed: ask them to click **Allow…** next to Firewall and to check that UPnP is on in their router. Or turn IPv6 on. |
+| … the host's PC only takes IPv4 from routers that keep ports … | Your router changes ports and the sharer's side is closed: ask them to click **Allow…** next to Firewall and to check that UPnP is on in their router (if their router's UPnP does not work: a port forwarded by hand, **Settings → Network → Fixed port**). Or turn IPv6 on. |
 | … although the host takes IPv4 from any port … | Something on your computer grabs UDP: a VPN, proxy or game accelerator (Clash TUN, UU, …). Turn it off, or let HdrCast bypass it. |
 | The host's PC has no IPv6 internet connection | The friend who shares needs IPv6 (same advice, their side). |
 | Neither side has IPv6 … | At least one of you needs IPv6; the rest of the message says why IPv4 did not work. |

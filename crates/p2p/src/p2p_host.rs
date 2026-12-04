@@ -52,6 +52,12 @@ pub struct P2pHostOptions {
     pub map_router_port: bool,
     /// `None` = the real router (tests point it at a stand-in).
     pub router_mapping: Option<PortMappingOptions>,
+    /// The IPv4 port (UDP) the router forwards to this PC because its owner set that up by hand; 0 = none, any
+    /// free port (docs/network.md §1.1). When the host gets this port, the router is not asked (UPnP), the
+    /// forward counts as there (only the firewall can still close the port: "open4"), and the public IPv4 with
+    /// this port is advertised. When the port is taken (another program has it, or Windows reserves it), the
+    /// host takes any free port and works as without it.
+    pub fixed_ipv4_port: u16,
     /// Whether the firewall lets unsolicited UDP reach this program: `Some(true)` (a rule, or no firewall),
     /// `Some(false)`, or `None` (unknown). Supplied by the app, which owns the Windows Firewall check.
     pub inbound_allowed: Option<Arc<dyn Fn() -> Option<bool> + Send + Sync>>,
@@ -145,6 +151,7 @@ impl Default for P2pHostOptions {
             heartbeat_ms: 10_000,
             map_router_port: true,
             router_mapping: None,
+            fixed_ipv4_port: 0,
             inbound_allowed: None,
             offer_remote_control: None,
             device: None,
@@ -349,13 +356,26 @@ impl P2pHost {
         self.inner.has_ipv6()
     }
 
-    /// The router forward of the IPv4 port (`None` when not asked for, or before [`start`](Self::start)).
+    /// The router forward of the IPv4 port (`None` when not asked for, when the port is forwarded by hand, or
+    /// before [`start`](Self::start)).
     pub fn router_mapping(&self) -> Option<&RouterPortMapping> {
         self.inner.router.get()
     }
 
+    /// The port of the IPv4 socket (`None` before [`start`](Self::start), or without IPv4).
+    pub fn ipv4_port(&self) -> Option<u16> {
+        self.inner.link.get().and_then(HostLink::ipv4_port)
+    }
+
+    /// The port forwarded by hand ([`P2pHostOptions::fixed_ipv4_port`]) when the IPv4 socket got it; `None`
+    /// when none was asked for, when it was taken, or before [`start`](Self::start).
+    pub fn forwarded_port(&self) -> Option<u16> {
+        self.inner.forwarded_port()
+    }
+
     /// Viewers can reach the IPv4 port from any address and port: the router forwards it (or there is no router)
-    /// and the firewall lets it in. `None` while that is still being found out. Advertised as "open4".
+    /// and the firewall lets it in. `None` while that is still being found out. Advertised as "open4". For a port
+    /// forwarded by hand ([`forwarded_port`](Self::forwarded_port)) it is the firewall's answer alone.
     pub fn ipv4_open(&self) -> Option<bool> {
         self.inner.ipv4_open()
     }
@@ -514,7 +534,11 @@ impl Inner {
         let g = &self.o.group;
         let keys = g.keys()?;
         let signal = SignalingClient::for_group(g)?;
-        let link = HostLink::new(&keys, &self.o.addresses.clone().unwrap_or_else(LinkAddresses::detect))?;
+        let mut addresses = self.o.addresses.clone().unwrap_or_else(LinkAddresses::detect);
+        if self.o.fixed_ipv4_port != 0 {
+            addresses.ipv4_port = self.o.fixed_ipv4_port;
+        }
+        let link = HostLink::new(&keys, &addresses)?;
         let weak = Arc::downgrade(self);
         link.on_session_changed({
             let weak = weak.clone();
@@ -544,11 +568,26 @@ impl Inner {
         self.since_ms.store(now_ms(), Ordering::Relaxed);
         (self.log)(&format!("[p2p] candidates: {}{}", link.candidates().join(", "), if link.has_ipv6() { "" } else { "  (no IPv6 on this PC)" }));
         let ipv4_port = link.ipv4_port();
+        let fixed = self.o.fixed_ipv4_port;
+        let forwarded = fixed != 0 && ipv4_port == Some(fixed);
+        if forwarded {
+            (self.log)(&format!(
+                "[p2p] fixed port: UDP {fixed}; the router must forward it to this PC{} (set up by hand, so UPnP is not asked)",
+                addresses.ipv4_advertise.map(|lan| format!(" ({lan})")).unwrap_or_default()
+            ));
+        } else if let (true, Some(port)) = (fixed != 0, ipv4_port) {
+            (self.log)(&format!(
+                "[p2p] fixed port: UDP {fixed} could not be used ({}), so this time it is UDP {port}{}. Is another program on that port? \
+                 Pick another one in Settings.",
+                link.ipv4_port_error().unwrap_or_else(|| "taken".to_string()),
+                if self.o.map_router_port { " and the router is asked as usual (UPnP)" } else { "" }
+            ));
+        }
         let _ = self.keys.set(keys);
         let _ = self.signal.set(signal);
         let _ = self.link.set(link);
 
-        if let (true, Some(port)) = (self.o.map_router_port, ipv4_port) {
+        if let (true, false, Some(port)) = (self.o.map_router_port, forwarded, ipv4_port) {
             let router = RouterPortMapping::new(port, self.o.router_mapping.clone(), self.log.clone());
             router.on_changed({
                 let weak = weak.clone();
@@ -636,7 +675,17 @@ impl Inner {
         self.o.inbound_allowed.as_ref().and_then(|ask| ask())
     }
 
+    /// The port forwarded by hand, when the IPv4 socket got it.
+    fn forwarded_port(&self) -> Option<u16> {
+        let fixed = self.o.fixed_ipv4_port;
+        (fixed != 0 && self.link.get()?.ipv4_port() == Some(fixed)).then_some(fixed)
+    }
+
     fn ipv4_open(&self) -> Option<bool> {
+        if self.forwarded_port().is_some() {
+            // nothing here can see a forward set up by hand: it counts as there, and only the firewall can say no
+            return self.inbound_allowed();
+        }
         let router = self.router.get()?;
         if matches!(router.state(), PortMappingState::Off | PortMappingState::Working) {
             return None;
@@ -812,6 +861,14 @@ impl Inner {
         let candidate = endpoint::format(&mapped);
         link.set_candidate(SOURCE_ECHO, Some(candidate.clone()));
         (self.log)(&format!("[p2p] public IPv4 mapping: {candidate}"));
+        if let Some(port) = self.forwarded_port() {
+            // the forward set up by hand: from anywhere, this port of the public address reaches this PC
+            let forwarded = endpoint::format(&SocketAddr::new(mapped.ip(), port));
+            if forwarded != candidate {
+                (self.log)(&format!("[p2p] the router sends this PC's packets out from another port: viewers also get {forwarded}, the port forwarded by hand"));
+            }
+            link.set_candidate(SOURCE_ROUTER, Some(forwarded));
+        }
         true
     }
 
@@ -1170,10 +1227,14 @@ impl Inner {
         if !p2p_diagnostics::has_public_ipv4(&viewer.candidates) {
             return "; they have no IPv6 and offered no public IPv4 address".to_string();
         }
-        match self.ipv4_open() {
-            Some(true) => "; nothing of theirs arrived although this PC takes IPv4 from any port: their side drops UDP (VPN, proxy, game accelerator?) or they need IPv6".to_string(),
-            Some(false) => format!("; if their router changes ports per destination, this PC must take IPv4 from any port first: {}", self.closed_ipv4_parts()),
-            None => String::new(),
+        match (self.ipv4_open(), self.forwarded_port()) {
+            (Some(true) | None, Some(port)) => format!(
+                "; nothing of theirs arrived on UDP {port}: check that the router forwards UDP {port} to this PC (set up by hand), \
+                 or their side drops UDP (VPN, proxy, game accelerator?)"
+            ),
+            (Some(true), None) => "; nothing of theirs arrived although this PC takes IPv4 from any port: their side drops UDP (VPN, proxy, game accelerator?) or they need IPv6".to_string(),
+            (Some(false), _) => format!("; if their router changes ports per destination, this PC must take IPv4 from any port first: {}", self.closed_ipv4_parts()),
+            (None, None) => String::new(),
         }
     }
 

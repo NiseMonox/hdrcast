@@ -173,7 +173,7 @@ fn damaged_pictures_never_reach_the_decoder_and_both_ends_see_the_loss() {
     let lossy = std::sync::Arc::new(LossyPath::new(150));
     let viewer = ViewerLink::new(
         &keys,
-        &LinkAddresses { ipv6: None, ipv4_bind: Some(Ipv4Addr::LOCALHOST), ipv4_advertise: None, filter_v6: None, filter_v4: Some(lossy.clone()) },
+        &LinkAddresses { ipv6: None, ipv4_bind: Some(Ipv4Addr::LOCALHOST), ipv4_port: 0, ipv4_advertise: None, filter_v6: None, filter_v4: Some(lossy.clone()) },
         0,
     )
     .unwrap();
@@ -329,7 +329,7 @@ fn a_resend_keeps_its_timestamp_and_the_viewer_measures_how_late_it_came() {
     let filter = std::sync::Arc::new(TwiceLost { every: 100, state: Mutex::new(Twice { rng: 0x2545_F491_4F6C_DD1D, ..Twice::default() }) });
     let viewer = ViewerLink::new(
         &keys,
-        &LinkAddresses { ipv6: None, ipv4_bind: Some(Ipv4Addr::LOCALHOST), ipv4_advertise: None, filter_v6: None, filter_v4: Some(filter.clone()) },
+        &LinkAddresses { ipv6: None, ipv4_bind: Some(Ipv4Addr::LOCALHOST), ipv4_port: 0, ipv4_advertise: None, filter_v6: None, filter_v4: Some(filter.clone()) },
         0,
     )
     .unwrap();

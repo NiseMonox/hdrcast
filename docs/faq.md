@@ -15,7 +15,8 @@ one.
   option such as "IPv6 firewall: block all incoming", set it back to the default.
 - **"…the host's PC only takes IPv4 from routers that keep ports…"**: the viewer's router uses a new port for every
   destination, and the sharer's side is not open. The sharer clicks **Allow…** on the **Firewall** line and makes sure
-  UPnP is on in their router (while they share, the panel on their **Share** page says what is missing).
+  UPnP is on in their router (while they share, the panel on their **Share** page says what is missing); a router whose
+  UPnP does not work needs a port forwarded by hand (**Settings → Network → Fixed port**, network.md §1.1).
   **"…although the host takes IPv4 from any port…"**: a VPN, proxy or game accelerator on the viewer's side takes the UDP.
 - **"Not live right now"**: HdrCast is not running on the other computer (or **Available to connect** is off there); the
   list refreshes every 10 s. **"… is full"**: the sharer's **Viewers at once** is reached.

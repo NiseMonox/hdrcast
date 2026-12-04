@@ -24,6 +24,9 @@ pub struct LinkAddresses {
     pub ipv6: Option<Ipv6Addr>,
     /// IPv4 bind address (normally 0.0.0.0); `None` = no IPv4 socket.
     pub ipv4_bind: Option<Ipv4Addr>,
+    /// IPv4 port to bind: 0 = any free port. One that cannot be had (another program has it, or Windows
+    /// reserves it) gives any free port instead, and the link's `ipv4_port_error` says why.
+    pub ipv4_port: u16,
     /// IPv4 address to advertise when bound to 0.0.0.0 (the LAN address); `None` = do not advertise.
     pub ipv4_advertise: Option<Ipv4Addr>,
     /// Test hooks.
@@ -33,16 +36,17 @@ pub struct LinkAddresses {
 
 impl Default for LinkAddresses {
     fn default() -> Self {
-        LinkAddresses { ipv6: None, ipv4_bind: Some(Ipv4Addr::UNSPECIFIED), ipv4_advertise: None, filter_v6: None, filter_v4: None }
+        LinkAddresses { ipv6: None, ipv4_bind: Some(Ipv4Addr::UNSPECIFIED), ipv4_port: 0, ipv4_advertise: None, filter_v6: None, filter_v4: None }
     }
 }
 
 impl LinkAddresses {
-    /// What this PC offers by default: its stable IPv6 and its LAN IPv4.
+    /// What this PC offers by default: its stable IPv6 and its LAN IPv4, on any free ports.
     pub fn detect() -> LinkAddresses {
         LinkAddresses {
             ipv6: local_addresses::best_ipv6(),
             ipv4_bind: Some(Ipv4Addr::UNSPECIFIED),
+            ipv4_port: 0,
             ipv4_advertise: local_addresses::lan_ipv4(),
             filter_v6: None,
             filter_v4: None,
@@ -55,6 +59,7 @@ impl std::fmt::Debug for LinkAddresses {
         f.debug_struct("LinkAddresses")
             .field("ipv6", &self.ipv6)
             .field("ipv4_bind", &self.ipv4_bind)
+            .field("ipv4_port", &self.ipv4_port)
             .field("ipv4_advertise", &self.ipv4_advertise)
             .field("filter_v6", &self.filter_v6.is_some())
             .field("filter_v4", &self.filter_v4.is_some())
@@ -64,8 +69,12 @@ impl std::fmt::Debug for LinkAddresses {
 
 /// The candidate the UDP echo vouches for: the public IPv4 mapping it saw.
 pub const SOURCE_ECHO: &str = "echo";
-/// The candidate the router vouches for: its forward of our port.
+/// The candidate the router vouches for: its forward of our port (by UPnP, or set up by hand).
 pub const SOURCE_ROUTER: &str = "router";
+
+/// Binding a given IPv4 port that is in use: this many tries, this far apart.
+const BIND_TRIES: u32 = 5;
+const BIND_RETRY: Duration = Duration::from_millis(100);
 
 /// What a role does with what arrives on the WAN sockets and with the timer. Everything is called on a network
 /// thread (the IPv6 socket's, the IPv4 socket's or the timer's).
@@ -84,6 +93,8 @@ pub(crate) struct LinkCore {
     keys: GroupKeys,
     v6: Option<UdpChannel>,
     v4: Option<UdpChannel>,
+    /// Why the IPv4 socket did not get [`LinkAddresses::ipv4_port`].
+    ipv4_port_error: Option<String>,
     candidates: Mutex<Candidates>,
     shared: Arc<Shared>,
     ticker: Mutex<Option<Worker>>,
@@ -178,16 +189,47 @@ impl LinkCore {
             v6 = Some(channel);
         }
         let mut v4 = None;
+        let mut ipv4_port_error = None;
         if let Some(bind) = addresses.ipv4_bind {
+            let mut channel = None;
+            if addresses.ipv4_port != 0 {
+                let at = SocketAddr::new(IpAddr::V4(bind), addresses.ipv4_port);
+                // a socket of ours that was closed a moment ago may take a little longer to let go of the port
+                for attempt in 0..BIND_TRIES {
+                    match wan(at, "v4", &addresses.filter_v4) {
+                        Ok(bound) => {
+                            channel = Some(bound);
+                            break;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::AddrInUse && attempt + 1 < BIND_TRIES => thread::sleep(BIND_RETRY),
+                        Err(e) => {
+                            ipv4_port_error = Some(e.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
             // an error here drops (and so closes) the IPv6 socket that was just bound
-            let channel = wan(SocketAddr::new(IpAddr::V4(bind), 0), "v4", &addresses.filter_v4)?;
+            let channel = match channel {
+                Some(channel) => channel,
+                None => wan(SocketAddr::new(IpAddr::V4(bind), 0), "v4", &addresses.filter_v4)?,
+            };
             let advertise = if bind.is_unspecified() { addresses.ipv4_advertise } else { Some(bind) };
             if let Some(advertise) = advertise {
                 candidates.own.push(endpoint::format(&SocketAddr::new(IpAddr::V4(advertise), channel.local_addr().port())));
             }
             v4 = Some(channel);
         }
-        Ok(LinkCore { keys: keys.clone(), v6, v4, candidates: Mutex::new(candidates), shared, ticker: Mutex::new(None), name: name.to_string() })
+        Ok(LinkCore {
+            keys: keys.clone(),
+            v6,
+            v4,
+            ipv4_port_error,
+            candidates: Mutex::new(candidates),
+            shared,
+            ticker: Mutex::new(None),
+            name: name.to_string(),
+        })
     }
 
     /// Connects the sockets and the timer to the role's handlers and starts the timer. Call once, when the
@@ -222,6 +264,12 @@ impl LinkCore {
 
     pub fn ipv4_port(&self) -> Option<u16> {
         self.v4.as_ref().map(|channel| channel.local_addr().port())
+    }
+
+    /// Why the IPv4 socket is not on [`LinkAddresses::ipv4_port`] (the system's words); `None` when it is, or
+    /// when any port would do.
+    pub fn ipv4_port_error(&self) -> Option<String> {
+        self.ipv4_port_error.clone()
     }
 
     pub fn ipv6_addr(&self) -> Option<SocketAddr> {

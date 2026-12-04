@@ -104,6 +104,10 @@ pub fn settings_save(app: Shared<'_>, handle: AppHandle, settings: AllSettings) 
     receiver.bitrate_limits = inner.receiver.bitrate_limits.clone();
     state::adopt_output(&mut sender, &inner.outputs);
     let theme_changed = ui.theme != inner.ui.theme;
+    if ui.clipboard_sync != inner.ui.clipboard_sync {
+        app.clipboard_sync.set_enabled(ui.clipboard_sync);
+        app.log(&format!("[clipboard] sharing the clipboard while a viewer controls is {}", if ui.clipboard_sync { "on" } else { "off" }));
+    }
     let sender_changed = sender != inner.sender;
     let receiver_changed = receiver != inner.receiver;
     let hw_dec_changed = receiver.hw_dec != inner.receiver.hw_dec;

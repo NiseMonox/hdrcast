@@ -817,10 +817,11 @@ mod mpv_ipc_messages {
             (12, "fullscreen"),
             (13, "mouse-pos"),
             (14, "osd-dimensions"),
+            (15, "focused"),
         ];
         assert_eq!(observed::ALL, expected);
         let commands: Vec<String> = observed::observe_commands().collect();
-        assert_eq!(commands.len(), 14);
+        assert_eq!(commands.len(), 15);
         assert_eq!(
             commands[0],
             r#"{"command":["observe_property",1,"demuxer-cache-duration"]}"#
@@ -832,6 +833,10 @@ mod mpv_ipc_messages {
         assert_eq!(
             commands[13],
             r#"{"command":["observe_property",14,"osd-dimensions"]}"#
+        );
+        assert_eq!(
+            commands[14],
+            r#"{"command":["observe_property",15,"focused"]}"#
         );
     }
 

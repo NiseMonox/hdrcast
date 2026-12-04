@@ -38,7 +38,7 @@ use hdrcast_media::low_latency;
 use hdrcast_media::sender::encoder_profiles;
 use hdrcast_media::sender::ffmpeg_command::{self, AudioCodec, FfmpegPlan};
 use hdrcast_media::sender::settings::{HdrMode, SenderSettings};
-use hdrcast_p2p::{JoinTicket, P2pHost, P2pHostOptions, SideUse, SwitchableStream, ViewerInfo, ViewerState};
+use hdrcast_p2p::{local_addresses, JoinTicket, P2pHost, P2pHostOptions, SideUse, SwitchableStream, ViewerInfo, ViewerState};
 use serde_json::{json, Value};
 use tauri::Emitter;
 
@@ -174,6 +174,11 @@ struct Session {
     low_latency: LowLatencyHost,
     /// Since when its engine has been running with nobody in control mode.
     low_latency_idle_since: Mutex<Option<Instant>>,
+    /// The port forwarded by hand that the session asked for (0 = none; docs/network.md §1.1). A socket keeps its
+    /// port: when the settings ask for another, the session starts again once nobody needs it.
+    fixed_port: u16,
+    /// That restart is on its way.
+    port_restart: AtomicBool,
 }
 
 #[derive(Default)]
@@ -325,10 +330,11 @@ fn start_hosting(app: &Arc<AppState>) -> Result<Arc<Session>, Vec<String>> {
     if let Some(session) = current(app) {
         return Ok(session);
     }
-    let (group, bitrate_bps, max_viewers, ffmpeg, (taken, watch_kbps, control_kbps)) = {
+    let (group, bitrate_bps, max_viewers, ffmpeg, (taken, watch_kbps, control_kbps), fixed_port) = {
         let inner = app.inner.lock().unwrap();
         let ffmpeg = state::ffmpeg_path(&inner.sender).map(|p| p.into_os_string()).unwrap_or_else(|| "ffmpeg".into());
-        (inner.group.current().clone(), inner.sender.bitrate_bps(), inner.sender.max_viewers.max(1) as u32, ffmpeg, bitrate_policy(&inner))
+        let max_viewers = inner.sender.max_viewers.max(1) as u32;
+        (inner.group.current().clone(), inner.sender.bitrate_bps(), max_viewers, ffmpeg, bitrate_policy(&inner), fixed_port_of(&inner.sender))
     };
     let keys = group.keys().map_err(|_| vec!["There is no group yet.".to_string()])?;
     let weak_app: Weak<AppState> = Arc::downgrade(app);
@@ -349,6 +355,7 @@ fn start_hosting(app: &Arc<AppState>) -> Result<Arc<Session>, Vec<String>> {
                 max_viewers,
                 job: Some(app.job.clone()),
                 map_router_port: state::router_mapping_wanted(),
+                fixed_ipv4_port: fixed_port,
                 inbound_allowed: Some(Arc::new(move || {
                     firewall_app.upgrade().and_then(|app| firewall_row::inbound_allowed(app.inner.lock().unwrap().firewall))
                 })),
@@ -378,6 +385,7 @@ fn start_hosting(app: &Arc<AppState>) -> Result<Arc<Session>, Vec<String>> {
         let hub = ControlHub::start(
             Arc::new(move |sid, payload| sender.upgrade().is_some_and(|s| s.host.send_side(sid, payload))),
             app.logger(),
+            Some(app.clipboard_sync.clone()),
         );
         let attach = ts.clone();
         let runner = SenderRunner::new(app.job.clone(), app.logger(), Arc::new(move |stdout| attach.attach(Box::new(stdout))));
@@ -434,6 +442,8 @@ fn start_hosting(app: &Arc<AppState>) -> Result<Arc<Session>, Vec<String>> {
             applying: Mutex::new(()),
             low_latency,
             low_latency_idle_since: Mutex::new(None),
+            fixed_port,
+            port_restart: AtomicBool::new(false),
         }
     });
     // the side channel carries remote control, keyframe requests, control mode's requests and requests for a lower
@@ -527,6 +537,34 @@ pub fn shut_down(app: &AppState) {
 
 /// The group changed: the old one's session ends, the new one's starts (when available).
 pub fn group_changed(app: &Arc<AppState>) {
+    shut_down(app);
+    autostart(app);
+}
+
+/// The port the settings forward by hand (0 = none; docs/network.md §1.1).
+fn fixed_port_of(sender: &SenderSettings) -> u16 {
+    u16::try_from(sender.fixed_port).ok().filter(|port| SenderSettings::FIXED_PORTS.contains(&i32::from(*port))).unwrap_or(0)
+}
+
+/// The settings ask for another fixed port than the session's socket has: the session starts again on it, unless
+/// somebody came in meanwhile (then the next idle moment does it).
+fn rejoin_on_new_port(app: &Arc<AppState>, session: &Arc<Session>, port: u16) {
+    {
+        let _one_at_a_time = session.starting.lock().unwrap();
+        // looked at again under the lock: somebody may have been let in meanwhile
+        let still_idle = !session.is_live()
+            && session.activity.lock().unwrap().admitting == 0
+            && session.host.viewers().is_empty()
+            && session.knocks.lock().unwrap().is_empty();
+        if !still_idle || !current(app).is_some_and(|s| Arc::ptr_eq(&s, session)) {
+            session.port_restart.store(false, Ordering::Release);
+            return;
+        }
+    }
+    app.log(&match port {
+        0 => "[app] the fixed port is off now: joining the group again on any free port".to_string(),
+        port => format!("[app] the fixed port is UDP {port} now: joining the group again on it"),
+    });
     shut_down(app);
     autostart(app);
 }
@@ -1120,6 +1158,18 @@ pub fn housekeeping(app: &Arc<AppState>) {
             }
         });
     }
+    // Another fixed port needs another socket: the session starts again once nobody watches, asks or is broadcast to.
+    let wanted_port = fixed_port_of(&app.inner.lock().unwrap().sender);
+    if wanted_port != session.fixed_port
+        && !session.is_live()
+        && sids.is_empty()
+        && session.knocks.lock().unwrap().is_empty()
+        && !session.port_restart.swap(true, Ordering::AcqRel)
+    {
+        let (app, session) = (app.clone(), session.clone());
+        thread::spawn(move || rejoin_on_new_port(&app, &session, wanted_port));
+        return;
+    }
     // A viewer asks for control: like a request to watch, it reaches the user even with the window out of sight.
     let asking: HashSet<String> = sids.iter().filter(|sid| session.hub.state_of(sid) == "requested").cloned().collect();
     let newly_asked = {
@@ -1224,7 +1274,7 @@ pub fn status(app: &AppState) -> Value {
         return json!({
             "mode": "off", "state": "idle", "detail": "", "attempt": 0, "uptimeSec": 0,
             "capture": null, "encode": null, "video": null, "p2p": null, "knocks": [], "problem": null, "device": device,
-            "endsInSec": null, "endedUnwatched": ended_unwatched,
+            "endsInSec": null, "endedUnwatched": ended_unwatched, "fixedPort": fixed_port_view(app, None),
         });
     };
     // live with nobody left of those who watched: housekeeping ends the broadcast when this runs out
@@ -1320,6 +1370,29 @@ pub fn status(app: &AppState) -> Value {
             "engine": session.low_latency.status(),
         },
         "bitrate": session.bitrate.status(),
+        "fixedPort": fixed_port_view(app, Some(session.as_ref())),
+    })
+}
+
+/// The port forwarded by hand as the Settings page shows it (docs/network.md §1.1): `null` when none is asked for
+/// and the session has none either.
+fn fixed_port_view(app: &AppState, session: Option<&Session>) -> Value {
+    let wanted = fixed_port_of(&app.inner.lock().unwrap().sender);
+    if wanted == 0 && session.is_none_or(|s| s.fixed_port == 0) {
+        return Value::Null;
+    }
+    let host = session.map(|s| &s.host);
+    let (bound, forwarded) = (host.and_then(|h| h.ipv4_port()), host.and_then(|h| h.forwarded_port()));
+    json!({
+        "port": wanted,
+        // the running session's socket has the port it asked for
+        "inUse": forwarded.is_some(),
+        // it asked for one and got another (another program has it, or Windows reserves it)
+        "taken": session.is_some_and(|s| s.fixed_port != 0) && bound.is_some() && forwarded.is_none(),
+        "ipv4Port": bound,
+        // the settings ask for another port than the session's: it starts again once nobody needs it
+        "pending": session.is_some_and(|s| s.fixed_port != wanted),
+        "lanIpv4": local_addresses::lan_ipv4().map(|address| address.to_string()),
     })
 }
 
