@@ -191,7 +191,11 @@ you cannot connect again for a minute).
   Parsec's *Swap Command and Ctrl*; `Option` is `Alt` (0.3.9 on both sides; an older sharer takes `Command` as the Windows
   key). From 0.3.12 on both sides, `Command`, `Option` and `Control` also work pressed or held on their own (`Control`
   opens the Start menu, `Option` held over `Tab` keeps the window switcher open). Shortcuts macOS keeps for itself
-  (`Command + Tab`, `Command + Space`, `Control + arrows`) and `Shift` on its own do not reach the sharer.
+  (`Command + Tab`, `Command + Space`, `Control + arrows`) do not reach the sharer.
+- **`Shift` on its own** (0.3.13 on the viewer, 0.3.12 on the sharer): a tap of `Shift` by itself, from a Mac or a PC,
+  reaches the sharer, so an input method there switches between Chinese and English as usual. `Shift` pressed together
+  with anything else (a key, a click, `Ctrl`, `Alt`) is not sent by itself: `Ctrl + Shift` and `Alt + Shift` alone do not
+  reach the sharer.
 - **Copy on one computer, paste on the other** (0.3.12 on both sides): while you control a computer, text and pictures
   copied on either one can be pasted on the other (up to 16 MB; files are not carried). What you copy in other programs on
   your own computer is sent when you go back to the player window; what the sharer had copied before you took control is

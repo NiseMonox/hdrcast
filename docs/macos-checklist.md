@@ -441,7 +441,7 @@ Mac 这边的做法见 design §3.3 的 macOS 一条和 §9、§9.2；全部只�
       Windows 的 `Ctrl` 组合生效；`Control+D` 显示桌面、`Control+E` 打开资源管理器、`Control+R` 打开运行（Win 键组合）；`Option+Tab` 切回上一个窗口（`Alt+Tab`）。
       `Command+Q`、`Command+W`、`Command+H`、`Command+M` 都发给主播（mpv 不会退出、关闭、隐藏或最小化，`--macos-menu-shortcuts=no`）。
       不这样 → 主播日志里看这位观众的输入到了没有（`[control] … input is arriving`），把现象发回来。已知到不了的：`Command+Tab`、`Command+空格`、
-      `Control+方向键`（macOS 自己用），单独按 `Shift`（切中英文）。单独按 `Control`（开始菜单）0.3.12 起能到，见第 19 步。
+      `Control+方向键`（macOS 自己用）。单独按 `Control`（开始菜单）0.3.12 起能到，见第 19 步；单独点 `Shift`（切中英文）0.3.13 起能到，见第 20 步。
 - [ ] **断开连接**：面板最下面的 **断开连接**：mpv 和悬浮窗一起关掉，观看页回到"未在观看"，日志 `[app] stopped watching`。
 - [ ] **切换显示器**（主播有两块以上的屏）：控制着主播时，面板里有 **显示器** 一栏，每块屏一个按钮（名字、分辨率），正在分享的那块高亮。点另一块：
       显示"正在切换…"，一两秒后画面换成那块屏，高亮跟过去；指针落点跟着换（指四个角对得上）。主播日志
@@ -473,3 +473,14 @@ Mac 这边的做法见 design §3.3 的 macOS 一条和 §9、§9.2；全部只�
 - [ ] **不该传的不传**：控制开始前主播剪贴板里已有的，Mac 上粘贴不出来。点 **只看不控** 后两边复制的都不再传。任一边关掉设置：不传，另一边日志
       `[clipboard] not shared: … has it switched off`。复制文件：不传，对方的剪贴板不变。
 - [ ] **旧版本**：主播是 0.3.11 时控制照常，Mac 日志 5 s 后 `[clipboard] not shared: the host runs a version without it`，修饰键单独按没反应（和以前一样）。
+
+## 20. 单独点一下 Shift（0.3.13；Mac 当观众，主播是 Windows：Mac 要 0.3.13，主播 0.3.12 或更新）
+
+做法见 design §9（"单独点一下 Shift"）；只做过类型检查。主播上用中文输入法（微软拼音或搜狗），设成单按 `Shift` 切中英文（微软拼音默认就是）。
+
+- [ ] **切中英文**：控制着主播，主播开着记事本、输入法在中文模式。Mac 上单独点一下 `Shift`：主播任务栏的输入法指示从"中"变成"英"，再点一下变回来。
+      Mac 的日志第一次有 `[control] a Shift pressed by itself went to the host (input methods switch language on it)`。
+      点完马上打字（松开 `Shift` 立刻按 `h`）：先切换，再打出来。
+- [ ] **一起按的不算**：`Shift+A` 打出大写 A，输入法不切换；按住 `Shift` 点击（选一段字）、按住 `Shift` 滚轮、`Command+Shift+Z`（重做）都不切换。
+- [ ] **不是在播放器里按完的不算**：按住 `Shift` 点回 mpv 再松开：不切换。按住 `Shift` 用鼠标点 HdrCast 的主窗口再松开：不切换。
+- [ ] 不这样 → 把 Mac 的日志（有没有上面那句）和主播的现象发回来。主播是 0.3.11 或更早时单点 `Shift` 没反应（和以前一样），别的键照常。

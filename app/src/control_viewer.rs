@@ -61,6 +61,8 @@ struct Inner {
     unread_modifiers: u8,
     /// The log says how this Mac's modifier keys reach the host (once per session).
     modifiers_noted: bool,
+    /// The log says a Shift pressed by itself went to the host (once per session).
+    shift_noted: bool,
     last_state: Option<ControlState>,
 }
 
@@ -124,6 +126,7 @@ impl ViewerControlLink {
         inner.last_state = None;
         inner.unread_modifiers = 0;
         inner.modifiers_noted = false;
+        inner.shift_noted = false;
     }
 
     /// The user asks for control (true) or gives it back to just watch (false).
@@ -282,6 +285,7 @@ impl ViewerControlLink {
         let now = self.now_us();
         let mut note = None;
         let mut modifier_note = None;
+        let mut shift_note = None;
         let mut clip_notes = Vec::new();
         let (datagram, pick, clips) = {
             let mut guard = self.inner.lock().unwrap();
@@ -293,25 +297,28 @@ impl ViewerControlLink {
             if control.state(now) == ControlState::Allowed && !released {
                 control.set_wants(true);
             }
-            // A Mac's Command, Option and Control by themselves, while the player has the keyboard.
-            if cfg!(target_os = "macos") {
-                let held = if focused && control.granted() { keyboard_modifiers() } else { None };
-                control.modifiers(held, now);
-                if !inner.modifiers_noted {
-                    let line = if control.modifiers_live() {
-                        Some("[control] this Mac's Command, Option and Control keys reach the host by themselves too")
-                    } else if inner.unread_modifiers >= UNREAD_MODIFIERS_NOTE_AFTER {
-                        Some(
-                            "[control] macOS does not say which of Command, Option and Control are held: they reach \
-                             the host only together with another key",
-                        )
-                    } else {
-                        None
-                    };
-                    if line.is_some() {
-                        inner.modifiers_noted = true;
-                        modifier_note = line;
-                    }
+            // The keyboard's own modifier keys, while the player has the keyboard: a Shift pressed by itself, and a
+            // Mac's Command, Option and Control by themselves.
+            let held = if focused && control.granted() { keyboard_modifiers() } else { None };
+            control.modifiers(held, now);
+            if !inner.shift_noted && control.shift_taps() > 0 {
+                inner.shift_noted = true;
+                shift_note = Some("[control] a Shift pressed by itself went to the host (input methods switch language on it)");
+            }
+            if cfg!(target_os = "macos") && !inner.modifiers_noted {
+                let line = if control.modifiers_live() {
+                    Some("[control] this Mac's Command, Option and Control keys reach the host by themselves too")
+                } else if inner.unread_modifiers >= UNREAD_MODIFIERS_NOTE_AFTER {
+                    Some(
+                        "[control] macOS does not say which of Command, Option and Control are held: they reach \
+                         the host only together with another key",
+                    )
+                } else {
+                    None
+                };
+                if line.is_some() {
+                    inner.modifiers_noted = true;
+                    modifier_note = line;
                 }
             }
             let datagram = control.poll(now);
@@ -351,7 +358,7 @@ impl ViewerControlLink {
             };
             (datagram, pick, clips)
         };
-        for line in [note, modifier_note].into_iter().flatten() {
+        for line in [note, modifier_note, shift_note].into_iter().flatten() {
             (self.log)(line);
         }
         for line in clip_notes {
@@ -417,28 +424,57 @@ impl ViewerControlLink {
     }
 }
 
-/// The Mac keyboard's Command, Option and Control as the system has them now ([`Mods`] bits). The right Option key is
-/// left out: mpv takes it as AltGr, which types characters (and reports no Alt with them).
+/// The Mac keyboard's Shift, Command, Option and Control as the system has them now ([`Mods`] bits). The right Option
+/// key is left out: mpv takes it as AltGr, which types characters (and reports no Alt with them).
 #[cfg(target_os = "macos")]
 fn keyboard_modifiers() -> Option<u8> {
     use objc2_core_graphics::{CGEventSource, CGEventSourceStateID};
     Some(mac_modifier_bits(CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState).0))
 }
 
-#[cfg(not(target_os = "macos"))]
+/// The PC keyboard's Shift, Ctrl, Alt and Windows keys as they are now ([`Mods`] bits). Only Shift by itself is sent
+/// from these (the others go with the keys they are used with); the rest tell whether it was by itself.
+#[cfg(windows)]
+fn keyboard_modifiers() -> Option<u8> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    };
+    // the high bit: down now
+    let down = |vk: VIRTUAL_KEY| unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0;
+    let mut mods = 0;
+    if down(VK_SHIFT) {
+        mods |= Mods::SHIFT;
+    }
+    if down(VK_CONTROL) {
+        mods |= Mods::CTRL;
+    }
+    if down(VK_MENU) {
+        mods |= Mods::ALT;
+    }
+    if down(VK_LWIN) || down(VK_RWIN) {
+        mods |= Mods::META;
+    }
+    Some(mods)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn keyboard_modifiers() -> Option<u8> {
     None
 }
 
-/// `CGEventFlags` as [`Mods`] bits: Control, Option (the left one, by its device bit) and Command.
+/// `CGEventFlags` as [`Mods`] bits: Shift, Control, Option (the left one, by its device bit) and Command.
 #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
 fn mac_modifier_bits(flags: u64) -> u8 {
+    const SHIFT: u64 = 0x0002_0000;
     const CONTROL: u64 = 0x0004_0000;
     const OPTION: u64 = 0x0008_0000;
     const COMMAND: u64 = 0x0010_0000;
     /// `NX_DEVICELALTKEYMASK`: of the two Option keys, the left one is down.
     const LEFT_OPTION: u64 = 0x0000_0020;
     let mut mods = 0;
+    if flags & SHIFT != 0 {
+        mods |= Mods::SHIFT;
+    }
     if flags & CONTROL != 0 {
         mods |= Mods::CTRL;
     }
@@ -458,8 +494,11 @@ mod tests {
     #[test]
     fn a_macs_modifier_flags_become_the_controls_bits() {
         assert_eq!(mac_modifier_bits(0), 0);
-        // caps lock, Shift and the numeric pad flags are not among the three
-        assert_eq!(mac_modifier_bits(0x0001_0000 | 0x0002_0000 | 0x0020_0000 | 0x0000_0102), 0);
+        // caps lock and the numeric pad flags are not modifier keys
+        assert_eq!(mac_modifier_bits(0x0001_0000 | 0x0020_0000 | 0x0000_0100), 0);
+        // Shift (left device bit 0x02, right 0x04)
+        assert_eq!(mac_modifier_bits(0x0002_0102), Mods::SHIFT);
+        assert_eq!(mac_modifier_bits(0x0003_0004), Mods::SHIFT);
         // Control (left device bit 0x01), Command (left 0x08)
         assert_eq!(mac_modifier_bits(0x0004_0001), Mods::CTRL);
         assert_eq!(mac_modifier_bits(0x0010_0008), Mods::META);
@@ -468,5 +507,6 @@ mod tests {
         assert_eq!(mac_modifier_bits(0x0008_0040), 0);
         assert_eq!(mac_modifier_bits(0x0008_0060), Mods::ALT);
         assert_eq!(mac_modifier_bits(0x001C_0029), Mods::CTRL | Mods::ALT | Mods::META);
+        assert_eq!(mac_modifier_bits(0x001E_002B), Mods::SHIFT | Mods::CTRL | Mods::ALT | Mods::META);
     }
 }

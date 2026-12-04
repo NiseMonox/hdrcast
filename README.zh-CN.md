@@ -85,7 +85,8 @@
 
 **观众这边**：主播允许你自动控制时，连上就是控制状态，播放窗口里的鼠标和键盘会发到主播电脑（`Ctrl + Alt + Enter` 切全屏和 `Ctrl + Alt + O` 悬浮窗留给本地播放器）。点 **只看不控** 交还，再点 **接管控制** 拿回来；主播设成"询问我"时点 **请求控制**，等主播同意。主播随时可以 **收回** 控制或 **断开** 你（被断开后一分钟内连不回去）。
 
-- Mac 上，主播是 Windows 时 `Command` 当 `Ctrl` 用、`Control` 当 Win 键用（`Command + C` 就是复制），和 Parsec 打开 "Swap Command and Ctrl" 一样；`Option` 是 `Alt`（双方都要 0.3.9；旧版主播把 `Command` 当 Win 键）。双方都是 0.3.12 起，`Command`、`Option`、`Control` 单独按、按住也有用（单按 `Control` 开开始菜单，按住 `Option` 连按 `Tab` 能停在切换窗口的界面上）。macOS 自己先拿走的快捷键（`Command + Tab`、`Command + 空格`、`Control + 方向键`）和单独按下的 `Shift` 到不了主播。
+- Mac 上，主播是 Windows 时 `Command` 当 `Ctrl` 用、`Control` 当 Win 键用（`Command + C` 就是复制），和 Parsec 打开 "Swap Command and Ctrl" 一样；`Option` 是 `Alt`（双方都要 0.3.9；旧版主播把 `Command` 当 Win 键）。双方都是 0.3.12 起，`Command`、`Option`、`Control` 单独按、按住也有用（单按 `Control` 开开始菜单，按住 `Option` 连按 `Tab` 能停在切换窗口的界面上）。macOS 自己先拿走的快捷键（`Command + Tab`、`Command + 空格`、`Control + 方向键`）到不了主播。
+- **单独点一下 `Shift`**（观众 0.3.13 起，主播 0.3.12 起）：从 Mac 或 Windows 观众单独点一下 `Shift` 能到主播，主播那边的输入法照常切换中英文。和别的键、鼠标、`Ctrl`、`Alt` 一起按的 `Shift` 不会单独发：单独的 `Ctrl + Shift`、`Alt + Shift` 到不了主播。
 - **这边复制、那边粘贴**（双方都要 0.3.12）：控制着对方时，在任一台电脑上复制的文字和图片，在另一台上都能粘贴（最大 16 MB；不传文件）。你在自己电脑的其他程序里复制的，回到播放窗口时才发过去；你接管控制之前主播剪贴板里已有的不发。两台电脑都要打开 **设置 → 远程控制时共享剪贴板**（默认开着）。macOS 可能会询问是否允许 HdrCast 粘贴来自其他 App 的内容：请允许，否则 Mac 上复制的内容传不过去。
 - 要操作对方的电脑，用 **控制模式** 连接（见下）：画面只晚几十毫秒，而不是观看时的几秒。观看模式保留 SRT 延迟和播放器缓冲，适合看，用来操作电脑会觉得慢。还没有相对鼠标（抓鼠标的游戏不行）。
 - Mac 当主播时，需要在"系统设置 → 隐私与安全性 → 辅助功能"里允许 HdrCast。Windows 上，以管理员身份运行的程序的窗口不接受注入的输入；在当主播的那台电脑上打开 **设置 → 控制以管理员身份运行的程序** 即可（Windows 会请求一次确认，详见 [FAQ](docs/faq.zh-CN.md)）。
