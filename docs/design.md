@@ -1176,9 +1176,13 @@ answer: "hdrcast/v1/answer-device" gid  sid  t  ok(true|false)  reason  cands  �
 **观众端不碰操作系统**：画面本来就在 mpv 的窗口里，mpv 的 JSON IPC 能给出一切。
 
 - 指针：观察属性 `mouse-pos`（`x, y, hover`）和 `osd-dimensions`（窗口大小与画面四周的黑边），换算成"画面内的比例坐标"；在黑边上或窗口外时不发位置。
+  mpv 只在指针位于窗口上（或从窗口里拖出去）时才更新位置，所以**位置变了就算在窗口上**，不只看 `hover`：macOS 上的 mpv 0.41
+  在窗口打开、改变大小或进入全屏时如果指针正在窗口里，会把 `hover` 清掉，要等指针移出窗口再回来才恢复。mpv 重启后先报的 0,0 不算移动。
 - 按键 / 鼠标键 / 滚轮：应用先问 mpv 自己的客户端名（`client_name`，形如 `ipc_0`），再 `define-section` 一个输入段，把**每个键名 × 16 种修饰键组合**
   都绑定到 `script-binding <客户端名>/hdrcast-input`（mpv 对修饰键是精确匹配，所以要全列出来；约 2600 行）。之后每次按键 mpv 发来
   `client-message ["key-binding","hdrcast-input","d-|u-|r-|p-…","Ctrl+c",…]`，带按下 / 抬起 / 重复和键名。非 ASCII 字符由 `any_unicode` 兜住。
+  滚轮还看数组的第 6 项（比例）：鼠标滚轮一格是 1，触控板一步只有零点几格，发 `120 × 比例`（单位 1/120 格，`ViewerControl::key_binding_scaled`），
+  不然触控板会滚得飞快；没有这一项的 mpv 算一整格。
   这个段只在主播允许期间启用（拖拽不会拖动播放器窗口：`--window-dragging=no` 一直开着，§3.1）；`Ctrl+Alt+ENTER`（本地切全屏）和 `Ctrl+Alt+O`
   （悬浮窗，§3.3）留给播放器自己，`Esc` 和其余的键都给主播。窗口的关闭按钮不是键，控制时也是停止观看。
 - mpv 报的字符已经带了 Shift（`A`、`!`），修饰键只作为别的键的前缀出现（`Ctrl+c`），单独按 Shift / Ctrl 不会上报。
@@ -1377,11 +1381,11 @@ ack    1 | 3 | serial u32 | 这之前的块都到了 u32 | 之后 64 块的位�
 | NVENC / AMF / QSV / x265 | `hevc_videotoolbox`（HDR：`-profile:v main10`、`p010le`；`-realtime 1 -allow_sw 0`）或 x265 |
 | mpv `--gpu-api=d3d11 --hwdec=d3d11va` | `--vo=gpu-next --hwdec=videotoolbox`（其余选项相同；HDR 直通是否还需要别的选项要在 XDR 屏上看） |
 | mpv IPC 命名管道 | 临时目录下的 Unix 套接字 |
-| 工具在 `tools\` | Homebrew：`/opt/homebrew/bin`、`/usr/local/bin`（`brew install ffmpeg mpv`），或应用包里的 `Resources/tools` |
+| 工具在 `tools\` | Homebrew：`/opt/homebrew/bin`、`/usr/local/bin`（`brew install ffmpeg-full mpv`；ffmpeg / ffprobe 先找 keg-only 的 `/opt/homebrew/opt/ffmpeg-full/bin`，在 PATH 之前，因为普通的 `ffmpeg` 不带 libsrt；Homebrew 的 mpv 也不带，靠默认的播放方式"自动"经过 ffmpeg），或应用包里的 `Resources/tools` |
 | `%APPDATA%\HdrCast` | `~/Library/Application Support/HdrCast` |
 | Windows 防火墙规则 + **放行…** | 没有对应物（界面不显示这一栏）；UPnP 照做 |
 | 稳定 IPv6 地址：`GetAdaptersAddresses` 的 SuffixOrigin / DAD 状态 | `getifaddrs` + `SIOCGIFAFLAG_IN6`（跳过 temporary / deprecated） |
-| `SendInput` | Quartz 事件（`CGEventPost`），需要"辅助功能"授权；字符键按 US 键位表给键码，表里没有的当 Unicode 文本；双击靠自己数点击次数 |
+| `SendInput` | Quartz 事件（`CGEventPost`），需要"辅助功能"授权；字符键按 US 键位表给键码，表里没有的当 Unicode 文本；双击靠自己数点击次数；滚轮一格 = 3 行，不足一行的量累积起来（观众用触控板时一步只有零点几格） |
 | 观众的 `Ctrl`、Win 键 | Mac 观众：`Command` 当 `Ctrl`、`Control` 当 Win 键（主播不是 Mac 时，0.3.9 起，§9）；mpv 的菜单快捷键关掉（`--macos-menu-shortcuts=no`）。单独的修饰键：播放器有键盘时读 `CGEventSourceFlagsState(HIDSystemState)`（0.3.12 起，§9）；Windows 观众读 `GetAsyncKeyState`，只用来发单独点一下的 `Shift`（0.3.13 起） |
 | 剪贴板：`GetClipboardSequenceNumber` + arboard | `NSPasteboard.changeCount` + 类型列表，PNG 原样读；读内容可能被系统问用户（macOS 15.4 起的预览功能，§9.3） |
 | 悬浮窗：`EnumWindows` 找 mpv 的窗口，切到别的程序就藏起来 | `CGWindowListCopyWindowInfo` 找 mpv 的窗口，别的程序的窗口压到悬浮窗时藏起来；mpv 用 `--native-fs=no` 在同一个 Space 里全屏（0.3.9 起，§3.3） |

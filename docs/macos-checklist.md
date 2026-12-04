@@ -21,7 +21,8 @@
 
 - [ ] Xcode Command Line Tools：`xcode-select --install`（提供链接器和 SDK）。
 - [ ] Rust 1.85 以上：`curl https://sh.rustup.rs -sSf | sh`，然后 `rustc --version`。
-- [ ] ffmpeg（要带 zscale，Homebrew 的就有）：`brew install ffmpeg`，`ffmpeg -filters | grep zscale` 有输出。
+- [ ] ffmpeg（要带 zscale 和 libsrt）：`brew install ffmpeg-full`（Homebrew 普通的 `ffmpeg` 两样都没有）。它是 keg-only，不在 PATH 里：
+      先 `export PATH="$(brew --prefix ffmpeg-full)/bin:$PATH"`，然后 `ffmpeg -filters | grep zscale` 有输出。
 - [ ] 取到仓库的 `rust-rewrite` 分支，`cd` 到仓库根目录。下文所有命令都在仓库根目录执行。
 - [ ] 命令按 **bash** 写（用到了 `$F` 的自动分词和 `%1` 作业号）；macOS 默认是 zsh，先执行一次 `bash` 再往下做。
 
@@ -337,7 +338,7 @@ macOS 特有的只有下面几处，写的时候同样只做过类型检查（`c
 ## 12. 构建与启动
 
 ```sh
-brew install ffmpeg mpv
+brew install ffmpeg-full mpv
 cargo install tauri-cli --version "^2" --locked
 ./build.sh --no-test          # 产物：dist/HdrCast.app 和 dmg；或者先 cargo run -p hdrcast 直接跑调试版
 open dist/HdrCast.app
@@ -346,8 +347,10 @@ open dist/HdrCast.app
 - [ ] 构建通过。失败时把 `dist/logs/build.log` 末尾发回来（最可能出问题的是 `app/src/window.rs` 的 macOS 分支和 `app/tauri.conf.json` 的 bundle 配置）。
 - [ ] 窗口：左上角是系统的红黄绿按钮，没有标题文字；侧边栏是半透明的毛玻璃（跟随窗口激活状态）；右上角**没有** Windows 式的最小化 / 关闭按钮；
       拖动侧边栏顶部或内容区顶部能移动窗口。浅色 / 深色跟随系统，**设置 → 外观** 能强制切换（毛玻璃也跟着变）。
-- [ ] 没有自签名 / 公证，第一次打开要在访达里右键 → 打开（或 `xattr -dr com.apple.quarantine dist/HdrCast.app`）。
-- [ ] **设置 → 工具**：ffmpeg、mpv 都显示"已找到"，路径是 `/opt/homebrew/bin/…`（Intel Mac 是 `/usr/local/bin/…`）。
+- [ ] 只有 ad-hoc 签名（`tauri.conf.json` 的 `signingIdentity: "-"`），没有公证：从别处拿到的副本第一次打开要在访达里右键 → 打开
+      （或 `xattr -dr com.apple.quarantine dist/HdrCast.app`）。ad-hoc 签名每次构建都不同，重新构建后录屏、辅助功能授权要重新给。
+- [ ] **设置 → 工具**：ffmpeg、mpv 都显示"已找到"：ffmpeg 是 `/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg`，mpv 是 `/opt/homebrew/bin/mpv`
+      （Intel Mac 是 `/usr/local/…`）。**播放方式** 默认是"自动（有 ffmpeg 就用）"，经过 ffmpeg-full 播放（Homebrew 的 mpv 不带 libsrt）。
 - [ ] 设置和日志在 `~/Library/Application Support/HdrCast/`；**设置 → 设置与日志 → 打开文件夹** 用访达打开它。
 - [ ] 没有"防火墙"一栏（那是 Windows 防火墙的）；**开播 → 声音** 里没有"排除程序"。
 
@@ -385,9 +388,12 @@ open dist/HdrCast.app
 
 - [ ] Mac 当**观众**：Windows 主播在"谁可以连接"里把这台 Mac 的控制设成"自动获得"（或"询问我"，Mac 上点 **请求控制**、主播允许），
       连上后在 mpv 窗口里移动鼠标、点击、打字、滚轮，主播那边跟着动。
+      进入 / 退出全屏、改变窗口大小之后，不用把鼠标移出窗口，主播的指针也马上跟着动。
+      触控板两指滚动时，主播那边滚得和鼠标滚轮差不多快，不会飞快地滚。
       0.3.9 起（双方都要）：主播是 Windows 时 `Command` 当 `Ctrl`、`Control` 当 Win 键，详见第 18 步；0.3.8 的主播把 `Command` 当 Win 键。
 - [ ] Mac 当**主播**：在"谁可以连接"里把观众的控制设成"询问我"，观众请求后点允许 → 第一次会要求在"系统设置 → 隐私与安全性 → 辅助功能"里勾选 HdrCast；
       勾选后再点一次允许。观众的指针被限制在正在分享的那块显示器上；双击、拖拽窗口、滚动、`Shift` 组合键都正常。
+      观众是 Mac 版、用触控板慢慢滚动时，这边也跟着一点点地滚（不足一行的量累积起来，不会被丢掉）。
       - 验证：`crates/control/src/inject/mac.rs`（Quartz 事件、US 键位表、双击计数）。键位不对（例如 `;` 打出别的字符）说明主播用的不是 US 键盘布局：把现象发回来。
 - [ ] 主播点 **收回** 或观众断线：按住的键 / 鼠标按钮 1.5 s 内被松开。
 
@@ -435,6 +441,7 @@ Mac 这边的做法见 design §3.3 的 macOS 一条和 §9、§9.2；全部只�
       最小化 mpv、切到别的桌面（Space）：按钮不见；回来又在。按钮不对（位置偏、跟不上、一直不出来）→ 截图 + 日志发回来。
 - [ ] **不抢键盘**：按钮出现时，mpv 仍是前台程序（菜单栏左上角还是 mpv），在 mpv 里打字照常到主播。
 - [ ] **点击和拖动**：mpv 在前台时单击按钮，一下就展开（不需要点两下）；"—" 或 `Esc` 收起后前台回到 mpv（菜单栏是 mpv），直接打字就到主播。
+      `Control+Option+O` 在播放窗口和展开的面板里都能展开 / 收起（Option 会把 O 变成 `ø`，面板认的是按键码）。
       拖按钮到画面左下角松手，它留在那里；退出 HdrCast 再观看还在左下。拖的时候按钮不往回跳。
 - [ ] **全屏**：`Control+Option+Enter` 或面板里的 **全屏**：mpv 铺满屏幕，没有切到新桌面的动画（`--native-fs=no`），按钮还在画面上。退出全屏同样。
 - [ ] **按键**（主播 Windows）：在主播上开记事本，Mac 上 `Command+A` 全选、`Command+C` / `Command+V` 复制粘贴、`Command+Z` 撤销、`Command+S` 保存都照
