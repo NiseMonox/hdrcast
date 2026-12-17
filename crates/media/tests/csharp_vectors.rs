@@ -218,13 +218,14 @@ fn the_catalogue_and_the_constants_are_unchanged() {
                 assert_eq!(reasons.map(mpv_log::describe).to_vec(), strings_of(&out));
             }
             Some("observed_properties") => {
-                // three were added for remote control; the first twelve keep their ids
+                // three were added for remote control and five for the virtual display; the first twelve keep
+                // their ids
                 let ours: Vec<Value> = observed::ALL[..12]
                     .iter()
                     .map(|(id, name)| json!([id, name]))
                     .collect();
                 assert_eq!(json!(ours), out);
-                assert_eq!(observed::ALL.len(), 15);
+                assert_eq!(observed::ALL.len(), 20);
             }
             Some("observe_commands") => {
                 assert_eq!(
@@ -494,7 +495,10 @@ fn sender_settings_files_are_read_normalised_and_used_like_the_csharp_did() {
         // and 0.3.11's port forwarded by hand (docs/network.md §1.1): none without the field
         assert_eq!(ours.as_object_mut().unwrap().shift_remove("fixedPort"), Some(json!(0)), "{file}");
         // and 0.3.7's control mode (§11): offered, at its own bitrate and frame rate
-        for (key, value) in [("controlMode", json!(true)), ("controlBitrateMbps", json!(30)), ("controlFps", json!(60))] {
+        // and 0.3.16's virtual display for a viewer in control (§9.4): not allowed without the field
+        for (key, value) in
+            [("controlMode", json!(true)), ("controlBitrateMbps", json!(30)), ("controlFps", json!(60)), ("virtualDisplay", json!(false))]
+        {
             assert_eq!(ours.as_object_mut().unwrap().shift_remove(key), Some(value), "{file}");
         }
         // where the C# gave its default (a missing or unreadable value), ours is today's default
@@ -647,6 +651,8 @@ fn receiver_settings_files_are_read_and_normalised_like_the_csharp_did() {
         assert_eq!(ours.as_object_mut().unwrap().shift_remove("overheadPercent"), Some(Value::from(0)), "{file}");
         // and 0.3.10's bitrate limits (§8.13): none
         assert_eq!(ours.as_object_mut().unwrap().shift_remove("bitrateLimits"), Some(serde_json::json!({})), "{file}");
+        // and 0.3.16's virtual display (§9.4): used where a host offers one
+        assert_eq!(ours.as_object_mut().unwrap().shift_remove("virtualDisplay"), Some(Value::from(true)), "{file}");
         let mut theirs: Value = serde_json::from_str(str_of(&out["normalized"])).unwrap();
         if s.frontend == ReceiverFrontend::MpvDirect {
             // 2 is "mpv direct" since 0.3.2; the C# had no such number and fell back to its 0

@@ -120,6 +120,9 @@ export function WatchPage() {
         <${Segmented} value=${!!receiver.controlMode} onChange=${(v) => set({ controlMode: v })}
           options=${[{ value: false, label: t('watch.modeWatch') }, { value: true, label: t('watch.modeControl') }]} />
       <//>
+      ${receiver.controlMode && html`<${Row} name=${t('watch.virtualDisplay')} hint=${t('watch.virtualDisplayHint')}>
+        <${Switch} on=${!!receiver.virtualDisplay} onChange=${(v) => set({ virtualDisplay: v })} />
+      <//>`}
       ${!receiver.controlMode && html`<${Row} name=${t('watch.latency')} hint=${t('watch.latencyHint')} disabled=${watching}>
         <${Segmented} value=${presetValue} onChange=${(v) => {
             setCustom(v < 0);

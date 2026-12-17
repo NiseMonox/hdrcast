@@ -8,6 +8,19 @@ import {
 } from '../components.js';
 import { mbpsText } from '../bitrate.js';
 
+/** What the virtual display row says (docs/design.md §9.4): who uses it, or why there can be none, or what it is. */
+function virtualHint(vd) {
+  if (vd.active) {
+    const a = vd.active;
+    const mode = `${a.width}×${a.height} · ${a.hz} Hz · ${a.scale} %${a.hdr ? ' · HDR' : ''}`;
+    return t('share.virtualActive', { viewer: a.viewer, mode });
+  }
+  if (vd.driver === 'missing') return t('share.virtualMissing');
+  if (vd.driver === 'unusable') return t('share.virtualUnusable', { problem: vd.problem || '' });
+  if (vd.busy) return t('share.virtualBusy', { what: vd.busy });
+  return t('share.virtualDisplayHint', { version: vd.version || '' });
+}
+
 /** The screen is being captured (live, or on request for somebody watching). */
 export function isSharing(status) {
   const s = status?.share?.state;
@@ -59,6 +72,8 @@ export function SharePage() {
   const status = s.status;
   const share = status.share;
   const plan = status.plan;
+  // the virtual display a viewer in control may have made (§9.4); Windows only
+  const vd = status.virtualDisplay;
   const sharing = isSharing(status);
   const viewers = share.p2p?.viewers || [];
   const knocks = share.knocks || [];
@@ -204,7 +219,10 @@ export function SharePage() {
         <${Row} name=${t('share.controlFps')} hint=${t('share.controlFpsHint')}>
           <${Segmented} value=${sender.controlFps} onChange=${(v) => set({ controlFps: v })}
             options=${[30, 60, 90, 120, 144, 240].map((v) => ({ value: v, label: String(v) }))} />
-        <//>`}
+        <//>
+        ${vd?.supported && html`<${Row} name=${t('share.virtualDisplay')} hint=${virtualHint(vd)}>
+          <${Switch} on=${!!sender.virtualDisplay} onChange=${(v) => set({ virtualDisplay: v })} disabled=${vd.driver !== 'ready' && !sender.virtualDisplay} />
+        <//>`}`}
     <//>
 
     <${Section} title=${t('share.sound')}>

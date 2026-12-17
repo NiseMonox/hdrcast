@@ -26,8 +26,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use hdrcast_capture::virtual_display::VirtualMode;
 use hdrcast_capture::{CaptureArgs, CaptureFormat, EncodeArgs, EngineEncoder, OutputInfo};
-use hdrcast_control::displays::{self, Display};
+use hdrcast_control::displays::{self, Display, VirtualProblem, VirtualSpec};
 use hdrcast_core::common::firewall::row as firewall_row;
 use hdrcast_core::group::device;
 use hdrcast_core::group::keys::GroupKeys;
@@ -45,12 +46,13 @@ use tauri::Emitter;
 use crate::access::{AccessSettings, Connect, Control};
 use crate::bitrate_host::BitrateHub;
 use crate::commands;
-use crate::control_host::{ControlHub, HostDisplay};
+use crate::control_host::{ControlHub, DisplayRequest, HostDisplay, HostDisplayList};
 use crate::keyframe_host::KeyframeHub;
 use crate::low_latency_host::{LowLatencyHost, LowLatencyPlan};
 use crate::net_report::{self, End, NetReport};
 use crate::sender_runner::{self, RunnerState, SendPlan, SenderRunner};
 use crate::state::{self, AppState, Inner};
+use crate::virtual_display::{self, Outcome};
 
 /// The encoder keeps running this long after the last viewer left, for a viewer who comes straight back.
 const IDLE_STOP: Duration = Duration::from_secs(20);
@@ -72,6 +74,9 @@ const STREAM_WAIT: Duration = Duration::from_secs(25);
 /// A change of the stream's settings while it runs restarts capture and encoder this long after the last edit:
 /// dragging the bitrate slider or trying out frame rates restarts once, not at every step.
 const RESTART_SETTLE: Duration = Duration::from_millis(800);
+/// How long the list of displays the capture engine indexes may take to show a display made, or to stop showing one
+/// removed (§9.4).
+const OUTPUTS_SETTLE: Duration = Duration::from_secs(5);
 /// Control mode's engine keeps running this long after the last viewer in control mode left (one that comes
 /// straight back, or joins again after a hiccup, finds it running).
 const LOW_LATENCY_IDLE_STOP: Duration = Duration::from_secs(10);
@@ -210,7 +215,7 @@ fn build_plan(app: &AppState, inner: &Inner, limit_kbps: Option<u32>) -> Result<
     if !inner.group.current().is_configured() {
         problems.push("There is no group yet. Create one (then send the invite to your friends), or paste an invite to join a friend's group.".to_string());
     }
-    let output = state::selected_output(sender, &inner.outputs);
+    let output = state::shared_output(inner);
     if output.is_none() {
         problems.push("No display selected.".to_string());
     }
@@ -221,7 +226,7 @@ fn build_plan(app: &AppState, inner: &Inner, limit_kbps: Option<u32>) -> Result<
     let (Some(output), Some(ffmpeg), true) = (output, ffmpeg, problems.is_empty()) else { return Err(problems) };
 
     let hdr = output.hdr && sender.hdr_mode == HdrMode::Auto;
-    let (width, height) = sender.resolve_size(output.width, output.height);
+    let (width, height) = state::stream_size(inner, output);
     let format = sender.resolve_format(output.hdr);
     let pid = std::process::id();
     let video_pipe = format!("{}-{pid}", CaptureArgs::DEFAULT_VIDEO_PIPE);
@@ -269,8 +274,8 @@ fn build_plan(app: &AppState, inner: &Inner, limit_kbps: Option<u32>) -> Result<
 /// `limit_kbps`: the lowest bitrate a viewer in control mode asked for (§8.13).
 fn build_low_latency_plan(inner: &Inner, limit_kbps: Option<u32>) -> Result<LowLatencyPlan, Vec<String>> {
     let sender = &inner.sender;
-    let output = state::selected_output(sender, &inner.outputs).ok_or_else(|| vec!["No display selected.".to_string()])?;
-    let (width, height) = sender.resolve_size(output.width, output.height);
+    let output = state::shared_output(inner).ok_or_else(|| vec!["No display selected.".to_string()])?;
+    let (width, height) = state::stream_size(inner, output);
     let format = sender.resolve_format(output.hdr);
     let capture_format = if format == CaptureFormat::P010 { CaptureFormat::Auto } else { format };
     let pid = std::process::id();
@@ -302,7 +307,7 @@ fn build_low_latency_plan(inner: &Inner, limit_kbps: Option<u32>) -> Result<LowL
 /// The display both streams capture, as the capture engine names it (empty when none is selected): remote control's
 /// pointer is confined to it.
 fn shared_display(inner: &Inner) -> String {
-    state::selected_output(&inner.sender, &inner.outputs).map(|o| o.device_name.clone()).unwrap_or_default()
+    state::shared_output(inner).map(|o| o.device_name.clone()).unwrap_or_default()
 }
 
 /// Control mode can be offered: switched on, and an NVIDIA GPU to encode on (the engine drives NVENC itself; one
@@ -310,6 +315,12 @@ fn shared_display(inner: &Inner) -> String {
 fn offers_control_mode(inner: &Inner, low_latency: Option<&LowLatencyHost>) -> bool {
     let nvidia = inner.outputs.iter().any(|o| o.adapter.to_ascii_uppercase().contains("NVIDIA"));
     inner.sender.offers_control_mode(nvidia) && !low_latency.is_some_and(LowLatencyHost::unavailable)
+}
+
+/// A viewer in control may have a virtual display made (§9.4): the Share page's switch, which sits with control
+/// mode's (and is offered only with it).
+pub fn virtual_allowed(sender: &SenderSettings) -> bool {
+    sender.control_mode && sender.virtual_display
 }
 
 /// The interval of the keyframes nobody asks for.
@@ -465,15 +476,17 @@ fn start_hosting(app: &Arc<AppState>) -> Result<Arc<Session>, Vec<String>> {
     session.host.on_stream_event(move |sid, event| keyframes.stream_event(sid, event));
     let keyframes = session.keyframes.clone();
     session.runner.on_news(move |news| keyframes.encoder_news(news));
-    // the viewer in control may share another display (§9.2)
+    // the viewer in control may share another display (§9.2), or one made just like its own screen (§9.4)
     let (list_app, pick_app) = (weak_app.clone(), weak_app.clone());
     session.hub.on_display_picks(
-        Arc::new(move || list_app.upgrade().map(|app| host_displays(&app.inner.lock().unwrap().outputs)).unwrap_or_default()),
-        Arc::new(move |viewer, device_name| {
+        Arc::new(move || list_app.upgrade().map(|app| host_display_list(&app)).unwrap_or_default()),
+        Arc::new(move |request| {
             let Some(app) = pick_app.upgrade() else { return };
-            let (viewer, device_name) = (viewer.to_string(), device_name.to_string());
-            // not on the network's thread: the settings are saved and the streams start again
-            thread::spawn(move || share_display_for(&app, &viewer, &device_name));
+            // not on the network's thread: the settings are saved, a display may be made, the streams start again
+            thread::spawn(move || match request {
+                DisplayRequest::Display { viewer, device_name } => share_display_for(&app, &viewer, &device_name),
+                DisplayRequest::Virtual { sid, viewer, spec } => share_virtual_display(&app, &sid, &viewer, &spec),
+            });
         }),
     );
 
@@ -533,6 +546,8 @@ pub fn shut_down(app: &AppState) {
     let Some(session) = app.share.session.lock().unwrap().take() else { return };
     app.log("[app] leaving the group session");
     session.shut_down();
+    // nothing captures it any more
+    remove_virtual_display(app, "this computer left the group session");
 }
 
 /// The group changed: the old one's session ends, the new one's starts (when available).
@@ -590,11 +605,13 @@ pub fn settings_changed(app: &AppState) {
     apply_to_control_mode(app, &session);
 }
 
-/// This computer's displays as a viewer in control sees them (§9.2): the first eight, by their capture index.
-fn host_displays(outputs: &[OutputInfo]) -> Vec<HostDisplay> {
+/// This computer's displays as a viewer in control sees them (§9.2): the first eight by their capture index (the
+/// first `room`), leaving out the virtual display `made`.
+fn host_displays(outputs: &[OutputInfo], made: Option<&str>, room: usize) -> Vec<HostDisplay> {
     outputs
         .iter()
         .filter(|o| o.attached_to_desktop)
+        .filter(|o| made.is_none_or(|name| !o.device_name.eq_ignore_ascii_case(name)))
         .filter_map(|o| {
             let display = Display {
                 id: u8::try_from(o.index).ok()?,
@@ -606,34 +623,335 @@ fn host_displays(outputs: &[OutputInfo]) -> Vec<HostDisplay> {
             };
             Some(HostDisplay { device_name: o.device_name.clone(), display })
         })
-        .take(displays::MAX_DISPLAYS)
+        .take(room)
         .collect()
+}
+
+/// The list a viewer in control gets (§9.2): this computer's displays, the virtual display a viewer had made in
+/// place of the eighth, and whether one can be made (§9.4).
+fn host_display_list(app: &AppState) -> HostDisplayList {
+    let (outputs, allowed, shared_virtual) = {
+        let inner = app.inner.lock().unwrap();
+        (inner.outputs.clone(), virtual_allowed(&inner.sender), inner.virtual_output.clone())
+    };
+    let made = app.virtual_displays.listed();
+    // while one is made again, the one it was is not a display of this computer's either
+    let leave_out = made.as_ref().map(|m| m.device_name.clone()).or(shared_virtual);
+    let room = displays::MAX_DISPLAYS - usize::from(made.is_some());
+    let mut list = host_displays(&outputs, leave_out.as_deref(), room);
+    list.extend(made);
+    HostDisplayList { displays: list, offer: app.virtual_displays.offer(allowed) }
 }
 
 /// A viewer who controls this computer picked another display (§9.2): it is shared as if this computer's user had
 /// picked it on the Share page. The setting is saved, the page shows it, and the streams that run start again on it.
+/// A virtual display a viewer had made (§9.4) is shared again when it is picked, and removed when another is.
 fn share_display_for(app: &AppState, viewer: &str, device_name: &str) {
-    let sender = {
+    if let Some((.., made, mode)) = app.virtual_displays.current().filter(|(.., made, _)| made.eq_ignore_ascii_case(device_name)) {
+        // (picked like any other display by a viewer from before 0.3.16)
+        if let Some(session) = current(app) {
+            let _one_at_a_time = session.starting.lock().unwrap();
+            let _one_change = app.virtual_displays.changing();
+            share_virtual_output(app, &session, viewer, &made, &mode, false);
+        }
+        return;
+    }
+    let (sender, was_virtual) = {
         let mut inner = app.inner.lock().unwrap();
         let Some(output) = inner.outputs.iter().find(|o| o.device_name.eq_ignore_ascii_case(device_name)).cloned() else { return };
-        if state::selected_output(&inner.sender, &inner.outputs).is_some_and(|o| o.device_name == output.device_name) {
+        let was_virtual = inner.virtual_output.is_some();
+        let chosen = state::selected_output(&inner.sender, &inner.outputs).is_some_and(|o| o.device_name == output.device_name);
+        if chosen && !was_virtual {
             return;
         }
-        inner.sender.output_index = output.index as i32;
-        inner.sender.output_device_name = output.device_name.clone();
-        inner.sender.output_friendly_name = output.friendly_name.clone();
-        if let Err(e) = inner.sender.save(&SenderSettings::default_path()) {
-            app.log(&format!("[app] could not save settings: {e}"));
+        if !chosen {
+            inner.sender.output_index = output.index as i32;
+            inner.sender.output_device_name = output.device_name.clone();
+            inner.sender.output_friendly_name = output.friendly_name.clone();
+            if let Err(e) = inner.sender.save(&SenderSettings::default_path()) {
+                app.log(&format!("[app] could not save settings: {e}"));
+            }
         }
         let name = if output.friendly_name.is_empty() { output.device_name.as_str() } else { output.friendly_name.as_str() };
         app.log(&format!("[control] {viewer} switched the shared display to {name} ({}x{})", output.width, output.height));
-        inner.sender.clone()
+        (inner.sender.clone(), was_virtual)
     };
     // the Share page keeps it (a later save of the page does not undo it)
     if let Some(handle) = app.handle.get() {
         let _ = handle.emit("sender", &sender);
     }
-    settings_changed(app);
+    if was_virtual {
+        // the streams go to the display picked, then the virtual display goes
+        remove_virtual_display(app, &format!("{viewer} picked another display"));
+    } else {
+        settings_changed(app);
+    }
+}
+
+// ---- the virtual display a viewer in control may have (§9.4) ----------------------------------------------------
+
+/// A viewer who controls this computer asked for a display just like its own screen (§9.4): it is made (or the one
+/// the viewer has stays, made again when its screen changed) and both streams share it, with the pointer confined
+/// to it. Whatever keeps it from being made, the viewer is told why and the streams go on as they were.
+fn share_virtual_display(app: &AppState, sid: &str, viewer: &str, spec: &VirtualSpec) {
+    let Some(session) = current(app) else { return };
+    let Some(owner) = session.admitted.lock().unwrap().get(sid).map(|a| a.who.id.clone()) else { return };
+    // one start of the streams and one change of the virtual display at a time, the locks taken in this order
+    // everywhere (ending a session holds the first while it removes the display)
+    let _one_at_a_time = session.starting.lock().unwrap();
+    let _one_change = app.virtual_displays.changing();
+    let refuse = |problem: VirtualProblem, why: &str| {
+        app.log(&format!("[virtual] no virtual display for {viewer}: {why}"));
+        session.hub.refuse_virtual(sid, problem);
+    };
+    let (allowed, adapter, hdr_allowed, had) = {
+        let inner = app.inner.lock().unwrap();
+        (virtual_allowed(&inner.sender), render_adapter(&inner), inner.sender.hdr_mode != HdrMode::ForceSdr, inner.virtual_output.clone())
+    };
+    if !allowed {
+        return refuse(VirtualProblem::Off, "this computer does not allow them (Share page, control mode)");
+    }
+    match app.virtual_displays.current() {
+        Some((other, other_name, ..)) if other != owner => {
+            return refuse(VirtualProblem::Taken, &format!("{other_name}'s virtual display is in use"));
+        }
+        Some(_) => {}
+        None => {
+            if let Some(found) = app.virtual_displays.foreign() {
+                return refuse(VirtualProblem::Busy, &format!("{found} is on, and two programs would arrange the displays"));
+            }
+        }
+    }
+    let mut mode = virtual_display::mode_of(spec);
+    // a host that sends SDR anyway makes an SDR display
+    mode.hdr &= hdr_allowed;
+    let log = app.logger();
+    let made = app.virtual_displays.make(&owner, viewer, mode, &adapter, &*log);
+    match (made, app.virtual_displays.current()) {
+        (Ok(outcome), Some((.., name, mode))) => {
+            let listed = outcome == Outcome::Kept
+                || wait_until_steady(app, &name, &mode, &adapter)
+                    && refresh_outputs(app, |outputs| outputs.iter().any(|o| o.device_name.eq_ignore_ascii_case(&name)));
+            if listed {
+                share_virtual_output(app, &session, viewer, &name, &mode, outcome == Outcome::Made);
+                return;
+            }
+            // made, but not among the displays the capture engine can capture: of no use, and in the way
+            app.log(&format!("[virtual] the capture engine does not list the virtual display {name}: removing it"));
+            if app.inner.lock().unwrap().virtual_output.take().is_some() {
+                restart_streams(app, &session);
+            }
+            if let Some(made) = app.virtual_displays.take() {
+                made.remove(&*log);
+            }
+            refresh_outputs(app, |outputs| !outputs.iter().any(|o| o.device_name.eq_ignore_ascii_case(&name)));
+            restart_streams_if_moved(app, &session);
+            session.hub.displays_changed();
+            refuse(VirtualProblem::Failed, "Windows did not list it for capture");
+        }
+        (made, _) => {
+            let why = made.err().unwrap_or_else(|| "it did not show up".to_string());
+            // made again and lost: the streams go back to the display the settings choose
+            if app.inner.lock().unwrap().virtual_output.take().is_some() {
+                restart_streams(app, &session);
+            }
+            refresh_outputs(app, |outputs| had.as_deref().is_none_or(|had| !outputs.iter().any(|o| o.device_name.eq_ignore_ascii_case(had))));
+            restart_streams_if_moved(app, &session);
+            session.hub.displays_changed();
+            refuse(VirtualProblem::Failed, &why);
+        }
+    }
+}
+
+/// How long a display just made has to stay as DXGI lists it before the streams capture it: Windows is still setting
+/// it up for a moment after it appears (mode, scale, HDR), and the capture engine gives up on a display it cannot
+/// open (Vibepollo waits the same way).
+const NEW_DISPLAY_STEADY: Duration = Duration::from_millis(500);
+
+/// Waits (up to [`OUTPUTS_SETTLE`]) until DXGI lists the virtual display `name` at the size of `mode`, unchanged for
+/// [`NEW_DISPLAY_STEADY`]; whether it lists it at all (at another size it is shared as it is). `adapter`: the GPU
+/// asked to draw it.
+fn wait_until_steady(app: &AppState, name: &str, mode: &VirtualMode, adapter: &str) -> bool {
+    let begun = Instant::now();
+    let shape = |o: &OutputInfo| (o.width, o.height, o.x, o.y, o.hdr);
+    let mut seen: Option<(OutputInfo, Instant)> = None;
+    loop {
+        let found = hdrcast_capture::enumerate_outputs()
+            .ok()
+            .and_then(|outputs| outputs.into_iter().find(|o| o.device_name.eq_ignore_ascii_case(name)));
+        let Some(output) = found else {
+            if begun.elapsed() >= OUTPUTS_SETTLE {
+                return false;
+            }
+            seen = None;
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        };
+        let since = match &seen {
+            Some((was, since)) if shape(was) == shape(&output) => *since,
+            _ => Instant::now(),
+        };
+        let sized = (output.width, output.height) == (mode.width as i32, mode.height as i32);
+        if sized && since.elapsed() >= NEW_DISPLAY_STEADY || begun.elapsed() >= OUTPUTS_SETTLE {
+            if !sized {
+                app.log(&format!(
+                    "[virtual] Windows shows the virtual display at {}x{}, not {}x{}: it is shared as it is",
+                    output.width, output.height, mode.width, mode.height
+                ));
+            }
+            if !adapter.is_empty() && !output.adapter.trim().eq_ignore_ascii_case(adapter.trim()) {
+                app.log(&format!(
+                    "[virtual] Windows draws the virtual display on {}, not {}: its pictures cross between the GPUs",
+                    output.adapter.trim(),
+                    adapter.trim()
+                ));
+            }
+            return true;
+        }
+        seen = Some((output, since));
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Both streams share the virtual display `device_name` from now on (`restart`: start them again even when they
+/// already did, because it was made again). Call with `session.starting` held.
+fn share_virtual_output(app: &AppState, session: &Session, viewer: &str, device_name: &str, mode: &VirtualMode, restart: bool) {
+    let before = app.inner.lock().unwrap().virtual_output.replace(device_name.to_string());
+    let changed = !before.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(device_name));
+    if changed || restart {
+        app.log(&format!("[control] {viewer} switched the shared display to a virtual display like their screen ({})", mode.describe()));
+        restart_streams(app, session);
+    }
+    // the list says so: the viewer sees it shared
+    session.hub.displays_changed();
+}
+
+/// Stops sharing the virtual display and removes it (§9.4): the streams first go to the display the settings choose,
+/// so that neither loses its picture, then the displays are arranged as they were. `why` is for the log; `unused`:
+/// only while its removal is still due (its viewer may have had it back meanwhile).
+fn remove_virtual_display_if(app: &AppState, why: &str, unused: bool) {
+    // (a session that is ending is no longer current, and may hold its `starting` while it ends)
+    let session = current(app);
+    let _one_at_a_time = session.as_ref().map(|s| s.starting.lock().unwrap());
+    let _one_change = app.virtual_displays.changing();
+    if unused && !app.virtual_displays.still_leaving() {
+        return;
+    }
+    let Some((_, owner_name, device_name, _)) = app.virtual_displays.current() else { return };
+    app.log(&format!("[virtual] removing {owner_name}'s virtual display {device_name}: {why}"));
+    if app.inner.lock().unwrap().virtual_output.take().is_some() {
+        if let Some(session) = &session {
+            restart_streams(app, session);
+        }
+    }
+    if let Some(made) = app.virtual_displays.take() {
+        made.remove(&*app.logger());
+    }
+    refresh_outputs(app, |outputs| !outputs.iter().any(|o| o.device_name.eq_ignore_ascii_case(&device_name)));
+    if let Some(session) = &session {
+        restart_streams_if_moved(app, session);
+        session.hub.displays_changed();
+    }
+}
+
+/// [`remove_virtual_display_if`], whatever its use.
+fn remove_virtual_display(app: &AppState, why: &str) {
+    remove_virtual_display_if(app, why, false);
+}
+
+/// The streams that run start again on the display shared now (a virtual display came or went, §9.4). Each start
+/// waits for the engine it replaces to stop: when this returns, neither captures the display shared before. Call
+/// with `session.starting` held.
+fn restart_streams(app: &AppState, session: &Session) {
+    if matches!(session.runner.state(), RunnerState::Starting | RunnerState::Streaming) {
+        *session.restart_due.lock().unwrap() = None;
+        app.log("[app] another display is shared: starting capture and encoder again (viewers stay connected)");
+        if let Err(problems) = start_runner(app, session) {
+            app.log(&format!("[app] the stream cannot go on ({}): stopping it", problems.join(" ")));
+            session.runner.stop();
+        }
+    }
+    if matches!(session.low_latency.state(), RunnerState::Starting | RunnerState::Streaming) {
+        let limit = session.bitrate.limit(Stream::Control);
+        let plan = build_low_latency_plan(&app.inner.lock().unwrap(), limit);
+        match plan {
+            Ok(plan) => {
+                app.log(&format!("[app] {}", plan.summary));
+                session.low_latency.start(plan);
+            }
+            Err(problems) => {
+                app.log(&format!("[app] control mode's stream cannot go on ({}): stopping it", problems.join(" ")));
+                session.low_latency.stop();
+            }
+        }
+    }
+    // the pointer of whoever controls is confined to it, streams or not
+    let display = shared_display(&app.inner.lock().unwrap());
+    session.hub.set_display(&display);
+}
+
+/// A display came or went, and the others may have other numbers in the list the capture engine indexes: a stream
+/// whose display has another number now starts again with it. The pointer's area is looked at again either way.
+/// Call with `session.starting` held.
+fn restart_streams_if_moved(app: &AppState, session: &Session) {
+    let (index, display) = {
+        let inner = app.inner.lock().unwrap();
+        (state::shared_output(&inner).and_then(|o| i32::try_from(o.index).ok()), shared_display(&inner))
+    };
+    let running = |state: RunnerState| matches!(state, RunnerState::Starting | RunnerState::Streaming);
+    let watch_moved = running(session.runner.state()) && session.runner.plan().is_some_and(|plan| captured_index(&plan.capture_argv) != index);
+    let control_moved = running(session.low_latency.state()) && session.low_latency.plan().is_some_and(|plan| Some(plan.capture.output_index) != index);
+    if watch_moved || control_moved {
+        restart_streams(app, session);
+    } else {
+        session.hub.set_display(&display);
+    }
+}
+
+/// The display a capture command line captures (`--output N`).
+fn captured_index(argv: &[String]) -> Option<i32> {
+    argv.iter().position(|a| a == "--output").and_then(|i| argv.get(i + 1)).and_then(|n| n.parse().ok())
+}
+
+/// Lists the displays again once one was made or removed, waiting (up to [`OUTPUTS_SETTLE`]) until `settled` says
+/// the list shows that; whether it did. The settings point at their display again (by its name: numbers may have
+/// moved), and the Share page hears of both.
+fn refresh_outputs(app: &AppState, settled: impl Fn(&[OutputInfo]) -> bool) -> bool {
+    let begun = Instant::now();
+    let (outputs, done) = loop {
+        match hdrcast_capture::enumerate_outputs() {
+            Ok(outputs) if settled(&outputs) => break (outputs, true),
+            Ok(outputs) if begun.elapsed() >= OUTPUTS_SETTLE => break (outputs, false),
+            Err(e) if begun.elapsed() >= OUTPUTS_SETTLE => {
+                app.log(&format!("[app] cannot list the displays: {e}"));
+                return false;
+            }
+            _ => thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    let (sender, view) = {
+        let mut inner = app.inner.lock().unwrap();
+        inner.outputs = outputs;
+        let outputs = inner.outputs.clone();
+        state::adopt_output(&mut inner.sender, &outputs);
+        (inner.sender.clone(), state::outputs_view(&inner.outputs))
+    };
+    if let Some(handle) = app.handle.get() {
+        let _ = handle.emit("outputs", &view);
+        let _ = handle.emit("sender", &sender);
+    }
+    done
+}
+
+/// The GPU a virtual display is drawn by: the one control mode encodes on (NVIDIA), or else the shared display's.
+fn render_adapter(inner: &Inner) -> String {
+    inner
+        .outputs
+        .iter()
+        .find(|o| o.adapter.to_ascii_uppercase().contains("NVIDIA"))
+        .or_else(|| state::selected_output(&inner.sender, &inner.outputs))
+        .map(|o| o.adapter.clone())
+        .unwrap_or_default()
 }
 
 /// The settings changed: control mode's engine, when it runs, follows them (§11). A new bitrate goes to it without a
@@ -1012,6 +1330,7 @@ pub fn stop(app: &AppState) {
         session.runner.stop();
         session.low_latency.stop();
     }
+    remove_virtual_display(app, "sharing stopped");
     session.host.announce_now();
     app.log("[app] stopped sharing; still available to the group");
 }
@@ -1135,6 +1454,22 @@ pub fn housekeeping(app: &Arc<AppState>) {
     session.keyframes.keep_only(&sids);
     session.bitrate.keep_only(&sids);
     control_mode_housekeeping(app, &session, &viewers);
+    // a virtual display goes a while after its viewer stopped controlling this computer, at once when they are
+    // switched off (§9.4)
+    let in_control: Vec<String> = session
+        .admitted
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(sid, _)| session.hub.state_of(sid) == "granted")
+        .map(|(_, admitted)| admitted.who.id.clone())
+        .collect();
+    let allowed = virtual_allowed(&app.inner.lock().unwrap().sender);
+    if app.virtual_displays.due_for_removal(allowed, &in_control) {
+        let app = app.clone();
+        let why = if allowed { "its viewer no longer controls this computer" } else { "virtual displays were switched off" };
+        thread::spawn(move || remove_virtual_display_if(&app, why, true));
+    }
     // from here on, the buffered stream: viewers in control mode have a stream of their own
     let viewers: Vec<_> = viewers.into_iter().filter(|v| !v.low_latency).collect();
     let restart = {

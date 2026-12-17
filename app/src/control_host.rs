@@ -3,8 +3,8 @@
 //! nothing a viewer held down stays down when they vanish. Every viewer's pointer is confined to the display that
 //! is shared, which each stream names when it starts and which is looked up again every second, because it moves
 //! when its resolution or the arrangement of the displays changes. A viewer who controls this computer is also told
-//! which displays it has, and may pick the one that is shared (docs/design.md §9.2), and the clipboard is shared with
-//! whoever controls this computer (§9.3).
+//! which displays it has, and may pick the one that is shared (docs/design.md §9.2) or have a virtual display made
+//! just like its own screen (§9.4), and the clipboard is shared with whoever controls this computer (§9.3).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use hdrcast_control::clipboard as clips;
-use hdrcast_control::displays::{self, Display, HostDisplays};
+use hdrcast_control::displays::{self, Display, HostDisplays, Pick, VirtualOffer, VirtualProblem, VirtualSpec};
 use hdrcast_control::inject::{self, ScreenRect};
 use hdrcast_control::{Button, Grant, HostControl, Injector, Key, Mods, SystemInjector};
 
@@ -33,10 +33,26 @@ pub struct HostDisplay {
     pub display: Display,
 }
 
+/// This computer's displays as a viewer in control sees them, and whether a virtual display can be made.
+#[derive(Debug, Clone, Default)]
+pub struct HostDisplayList {
+    pub displays: Vec<HostDisplay>,
+    pub offer: VirtualOffer,
+}
+
+/// What a viewer who controls this computer asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisplayRequest {
+    /// Share the display of that device name.
+    Display { viewer: String, device_name: String },
+    /// Make a virtual display like this and share it, for the viewer of session `sid`.
+    Virtual { sid: String, viewer: String, spec: VirtualSpec },
+}
+
 /// This computer's displays, as they are now.
-pub type ListDisplays = Arc<dyn Fn() -> Vec<HostDisplay> + Send + Sync>;
-/// A viewer who controls this computer (by name) wants the display of that device name shared.
-pub type ShareDisplay = Arc<dyn Fn(&str, &str) + Send + Sync>;
+pub type ListDisplays = Arc<dyn Fn() -> HostDisplayList + Send + Sync>;
+/// A viewer who controls this computer wants another display shared.
+pub type ShareDisplay = Arc<dyn Fn(DisplayRequest) + Send + Sync>;
 
 /// With this set, what a viewer does is written to the log instead of done: for trying remote control with host
 /// and viewer on the same computer, where real input would feed back into the player window it comes from.
@@ -131,6 +147,8 @@ struct Inner {
     /// This computer's displays as last listed (every [`DISPLAY_CHECK`] while there are sessions), and when.
     listed: Vec<HostDisplay>,
     listed_at: Option<Instant>,
+    /// Whether a virtual display can be made, as last listed.
+    offer: VirtualOffer,
 }
 
 impl Inner {
@@ -193,6 +211,7 @@ impl ControlHub {
                 display_checked: Instant::now(),
                 listed: Vec::new(),
                 listed_at: None,
+                offer: VirtualOffer::None,
             }),
             send,
             log,
@@ -290,30 +309,61 @@ impl ControlHub {
         // not under the hub's lock: the list comes from the app's state
         let listed = list();
         let mut inner = self.inner.lock().unwrap();
-        inner.listed = listed;
+        inner.listed = listed.displays;
+        inner.offer = listed.offer;
         inner.listed_at = Some(Instant::now());
     }
 
+    /// Lists the displays again at the next tick (the app made or removed a virtual display).
+    pub fn displays_changed(&self) {
+        self.inner.lock().unwrap().listed_at = None;
+    }
+
     /// A viewer's pick of another display: passed on when the viewer controls this computer and the display is
-    /// there; otherwise the viewer is told it was refused.
+    /// there (or a virtual display can be made); otherwise the viewer is told it was refused.
     fn on_display_pick(&self, sid: &str, payload: &[u8]) {
         let wanted = {
             let mut guard = self.inner.lock().unwrap();
             let inner = &mut *guard;
             let Some(entry) = inner.sessions.get_mut(sid) else { return };
-            let Some(id) = entry.displays.on_datagram(payload) else { return };
-            match inner.listed.iter().find(|d| d.display.id == id) {
-                Some(d) if entry.control.granted() => Some((entry.name.clone(), d.device_name.clone())),
-                _ => {
-                    entry.displays.refuse();
-                    None
-                }
+            let Some(pick) = entry.displays.on_datagram(payload) else { return };
+            let granted = entry.control.granted();
+            match pick {
+                Pick::Display(id) => match inner.listed.iter().find(|d| d.display.id == id) {
+                    Some(d) if granted => {
+                        Some(DisplayRequest::Display { viewer: entry.name.clone(), device_name: d.device_name.clone() })
+                    }
+                    _ => {
+                        entry.displays.refuse();
+                        None
+                    }
+                },
+                Pick::Virtual(spec) => match inner.offer {
+                    VirtualOffer::Offered if granted => {
+                        Some(DisplayRequest::Virtual { sid: sid.to_string(), viewer: entry.name.clone(), spec })
+                    }
+                    VirtualOffer::Unavailable(problem) => {
+                        entry.displays.refuse_virtual(problem);
+                        None
+                    }
+                    _ => {
+                        entry.displays.refuse();
+                        None
+                    }
+                },
             }
         };
-        let Some((viewer, device_name)) = wanted else { return };
+        let Some(request) = wanted else { return };
         let share = self.display_picks.lock().unwrap().as_ref().map(|(_, share)| share.clone());
         if let Some(share) = share {
-            share(&viewer, &device_name);
+            share(request);
+        }
+    }
+
+    /// The virtual display a viewer asked for was not made: it is told why.
+    pub fn refuse_virtual(&self, sid: &str, problem: VirtualProblem) {
+        if let Some(entry) = self.inner.lock().unwrap().sessions.get_mut(sid) {
+            entry.displays.refuse_virtual(problem);
         }
     }
 
@@ -406,6 +456,7 @@ impl ControlHub {
             let mut guard = self.inner.lock().unwrap();
             let shared = guard.shared_id();
             let inner = &mut *guard;
+            let offer = inner.offer;
             let listed: Vec<Display> = if inner.sessions.values().any(|e| e.control.granted()) {
                 inner.listed.iter().map(|d| d.display.clone()).collect()
             } else {
@@ -422,7 +473,7 @@ impl ControlHub {
                 }
                 // the displays, to whoever controls this computer
                 if entry.control.granted() && !listed.is_empty() {
-                    if let Some(datagram) = entry.displays.poll(&listed, shared, now) {
+                    if let Some(datagram) = entry.displays.poll(&listed, shared, offer, now) {
                         out.push((sid.clone(), datagram));
                     }
                 } else {
@@ -619,8 +670,12 @@ mod tests {
         let picks = Arc::new(Mutex::new(Vec::new()));
         let into = picks.clone();
         rig.hub.on_display_picks(
-            Arc::new(move || listed.clone()),
-            Arc::new(move |viewer, device| into.lock().unwrap().push(format!("{viewer} -> {device}"))),
+            Arc::new(move || HostDisplayList { displays: listed.clone(), offer: VirtualOffer::None }),
+            Arc::new(move |request| {
+                if let DisplayRequest::Display { viewer, device_name } = request {
+                    into.lock().unwrap().push(format!("{viewer} -> {device_name}"));
+                }
+            }),
         );
         rig.hub.set_display(SHARED);
         rig.take_control();
@@ -642,6 +697,62 @@ mod tests {
         assert!(displays.pick(0, 1_000_000));
         rig.hub.on_datagram("s1", &displays.poll(1_000_000).unwrap());
         assert_eq!(picks.lock().unwrap().len(), 1);
+        rig.hub.stop();
+    }
+
+    #[test]
+    fn a_virtual_display_is_asked_for_where_one_can_be_made_and_refused_with_the_reason_elsewhere() {
+        let mut rig = Rig::new(&[(SHARED, FOUR_K)]);
+        let display = Display { id: 0, name: "AW3225QF".to_string(), width: 3840, height: 2160, refresh_hz: 240, hdr: true };
+        let listed = vec![HostDisplay { device_name: SHARED.to_string(), display }];
+        let offer = Arc::new(Mutex::new(VirtualOffer::Unavailable(VirtualProblem::Busy)));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (now_offered, seen) = (offer.clone(), requests.clone());
+        rig.hub.on_display_picks(
+            Arc::new(move || HostDisplayList { displays: listed.clone(), offer: *now_offered.lock().unwrap() }),
+            Arc::new(move |request| seen.lock().unwrap().push(request)),
+        );
+        rig.hub.set_display(SHARED);
+        rig.take_control();
+        let mut displays = ViewerDisplays::new(&KEY);
+        fn hear(rig: &mut Rig, displays: &mut ViewerDisplays) {
+            rig.hub.tick();
+            rig.exchange();
+            for list in std::mem::take(&mut rig.lists) {
+                displays.on_datagram(&list, 0);
+            }
+        }
+        hear(&mut rig, &mut displays);
+        let list = displays.list().expect("the viewer in control was told the displays");
+        assert!(!list.virtual_offered);
+        assert_eq!(list.virtual_problem, Some(VirtualProblem::Busy), "and why there is no virtual display");
+        let mac = VirtualSpec { width: 3024, height: 1964, refresh_mhz: 120_000, scale_percent: 200, hdr: true };
+        assert!(!displays.pick_virtual(mac, 0));
+
+        // offered now: the pick goes to the app with the viewer's screen
+        *offer.lock().unwrap() = VirtualOffer::Offered;
+        rig.hub.displays_changed();
+        hear(&mut rig, &mut displays);
+        assert!(displays.list().unwrap().virtual_offered);
+        assert!(displays.pick_virtual(mac, 0));
+        rig.hub.on_datagram("s1", &displays.poll(0).unwrap());
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [DisplayRequest::Virtual { sid: "s1".to_string(), viewer: "Mac".to_string(), spec: mac }]
+        );
+
+        // the app could not make it: the viewer hears why
+        rig.hub.refuse_virtual("s1", VirtualProblem::Failed);
+        hear(&mut rig, &mut displays);
+        let list = displays.list().unwrap();
+        assert!(list.refused);
+        assert_eq!(list.virtual_problem, Some(VirtualProblem::Failed));
+
+        // control taken back: a pick is refused, the app hears nothing
+        rig.hub.decide("s1", false).unwrap();
+        assert!(displays.pick_virtual(mac, 1_000_000));
+        rig.hub.on_datagram("s1", &displays.poll(1_000_000).unwrap());
+        assert_eq!(requests.lock().unwrap().len(), 1);
         rig.hub.stop();
     }
 

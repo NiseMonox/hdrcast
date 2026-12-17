@@ -21,6 +21,7 @@ mod surfaces;
 mod timer;
 mod util;
 mod video;
+pub(crate) mod virtual_display;
 
 use std::io;
 

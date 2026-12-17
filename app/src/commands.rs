@@ -147,6 +147,7 @@ pub fn settings_save(app: Shared<'_>, handle: AppHandle, settings: AllSettings) 
     if receiver_changed {
         // the panel over the player shows them too
         let _ = handle.emit_to(crate::overlay::LABEL, "receiver", &receiver);
+        crate::watch::receiver_changed(&app, &receiver);
     }
     if hw_dec_changed {
         crate::watch::set_hwdec(&app, receiver.hw_dec);
@@ -294,7 +295,7 @@ pub fn audio_apps(app: Shared<'_>) -> Vec<String> {
 pub fn encoders_probe(app: Shared<'_>) -> CmdResult {
     let (ffmpeg, hdr) = {
         let inner = app.inner.lock().unwrap();
-        let hdr = state::selected_output(&inner.sender, &inner.outputs).is_some_and(|o| o.hdr)
+        let hdr = state::shared_output(&inner).is_some_and(|o| o.hdr)
             && inner.sender.hdr_mode == HdrMode::Auto;
         (state::ffmpeg_path(&inner.sender), hdr)
     };

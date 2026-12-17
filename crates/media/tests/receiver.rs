@@ -818,10 +818,15 @@ mod mpv_ipc_messages {
             (13, "mouse-pos"),
             (14, "osd-dimensions"),
             (15, "focused"),
+            (16, "display-width"),
+            (17, "display-height"),
+            (18, "display-fps"),
+            (19, "display-hidpi-scale"),
+            (20, "display-names"),
         ];
         assert_eq!(observed::ALL, expected);
         let commands: Vec<String> = observed::observe_commands().collect();
-        assert_eq!(commands.len(), 15);
+        assert_eq!(commands.len(), 20);
         assert_eq!(
             commands[0],
             r#"{"command":["observe_property",1,"demuxer-cache-duration"]}"#
@@ -1107,7 +1112,7 @@ mod receiver_settings {
         assert!(!s.bitrate_limits.contains_key("hostA"), "taking it back leaves nothing behind");
         // as written, and as a hand-edited file may have it
         let text = serde_json::to_string(&s).unwrap();
-        assert!(text.ends_with(r#","bitrateLimits":{"hostB":1000}}"#), "{text}");
+        assert!(text.ends_with(r#","bitrateLimits":{"hostB":1000},"virtualDisplay":true}"#), "{text}");
         let read: ReceiverSettings =
             serde_json::from_str(r#"{"bitrateLimits":{" hostC ":5000,"hostD":0,"":3000,"hostE":9999999}}"#).unwrap();
         let read = read.normalized();

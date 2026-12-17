@@ -1339,9 +1339,10 @@ answer: "hdrcast/v1/answer-device" gid  sid  t  ok(true|false)  reason  cands  �
  9  ..  ChaCha20-Poly1305(key = controlKey(sid), nonce = kind || 0 0 0 || counter, aad = "HDRCCTL1")
 ```
 
-- 列表明文：版本 1、已回答的最后一个选择的序号（u32，0 = 还没有）、标志（bit0 = 那次选择做不到：没有这块屏了）、正在分享的那块的 id（0xff = 不在列表里）、
-  块数（≤ 8），然后每块：id（主播的采集序号）、宽、高、刷新率 Hz（各 u16）、标志（bit0 = 开着 HDR）、名字的长度和名字（UTF-8，≤ 48 字节，在字符之间截断）。
-  选择明文：版本 1、序号（u32，每个会话从 1 起）、要的那块的 id。
+- 列表明文：版本 1、已回答的最后一个选择的序号（u32，0 = 还没有）、标志（bit0 = 那次选择做不到：没有这块屏了；0.3.16 起 bit1 和 bit4～6 说虚拟显示器，§9.4）、
+  正在分享的那块的 id（0xff = 不在列表里）、块数（≤ 8），然后每块：id（主播的采集序号；0xfe = 虚拟显示器，§9.4）、宽、高、刷新率 Hz（各 u16）、
+  标志（bit0 = 开着 HDR）、名字的长度和名字（UTF-8，≤ 48 字节，在字符之间截断）。
+  选择明文：版本 1、序号（u32，每个会话从 1 起）、要的那块的 id；要虚拟显示器的选择是版本 2（§9.4）。
 - 主播对控制它的观众：列表一变（分享的那块换了、有屏插拔）马上发，否则每秒发一次；显示器列表每秒重读一次。观众：选择每 250 ms 重发，直到列表回答了它；
   回答之后悬浮窗写"正在切换…"，直到主播分享的就是它（主播重启采集要一两秒，最多等 8 s），被拒绝就马上不等了。同一个选择主播只做一次。
 - 兼容：0.3.8 及以前的主播从不发列表，悬浮窗里就没有这一栏；旧观众打不开 'D'（不是它两个方向里的报文），直接丢掉。
@@ -1387,6 +1388,61 @@ ack    1 | 3 | serial u32 | 这之前的块都到了 u32 | 之后 64 块的位�
 - **没验证过**：真的系统剪贴板上的读写，两个系统都没试（测试不碰用户的剪贴板）：Windows 上文字走的是邀请检测（§2.7）用了很久的 arboard，图片是新的；
   Mac 只做过 aarch64-apple-darwin 的类型检查，macOS 会不会问、问了之后什么样也没见过。见 windows-checklist §20、macos-checklist §19。
   有单元测试的：传输协议（丢包、乱序、大图、旧版本、设置关着）、PNG 的编码解码、两边的同步逻辑（假的剪贴板：两边互相粘贴、观众失去键盘时不读、设置关着或没有控制时什么都不动）。
+
+### 9.4 虚拟显示器：和观众的屏幕一模一样（0.3.16 起，Windows 主播）
+
+像 Vibepollo / Apollo 本地串流时的虚拟主屏（Vibepollo 的 `extended_primary_isolated`）：控制模式的观众拿到控制权后，Windows 主播用 SudoVDA 虚拟一块
+和观众屏幕一样的显示器（分辨率、刷新率、缩放、HDR），设成主屏，别的显示器挪到一边，两路流都分享它；观众的播放器自动全屏，画面和屏幕一个像素对一个像素。
+`crates/capture/src/virtual_display.rs`（模式、排列的算法）和 `crates/capture/src/win/virtual_display.rs`（驱动、排列、缩放、HDR），
+`app/src/virtual_display.rs`（同时只有一块、归谁、崩溃后的清理），`share.rs` 的 `share_virtual_display` / `remove_virtual_display`，
+`control_viewer.rs`（量屏幕、自动要、全屏）。
+
+- **开关**。主播：开播 → 控制模式 → **虚拟显示器**（`sender.json` 的 `virtualDisplay`，默认关：它会重新排列这台电脑的显示器；只在提供控制模式时有）。
+  观众：观看 → 连接 → 模式选"控制"后的 **虚拟显示器**（`receiver.json` 的 `virtualDisplay`，默认开）。只有 Windows 主播能做（Mac 没有这样的驱动）；
+  Mac 和 Windows 观众都能要。
+- **驱动**：SudoVDA（SudoMaker 的 Virtual Display Adapter，MIT；装 Apollo 时一起装）。普通程序就能打开（设备的 ACL 允许所有用户读写），
+  不用管理员；Vibepollo 自己的 Sunshine Virtual Display Driver 的控制接口只给 SYSTEM，HdrCast 打不开。按它的设备接口 {e5bcc234-1e0c-418a-a0d4-ef8b7501414d} 找，
+  协议版本要 0.2 起（`GET_PROTOCOL_VERSION`）。用 DeviceIoControl：ADD（宽、高、刷新率 mHz、GUID、名字、序列号）回适配器 LUID 和 target；REMOVE（GUID）；
+  SET_RENDER_ADAPTER（LUID）；PING。驱动的看门狗在它的超时（`GET_WATCHDOG` 读出，几秒）内收不到 ping 就删掉它所有的显示器，所以有显示器期间 `virtual-display` 线程每三分之一个超时 ping 一次；
+  HdrCast 崩溃了，几秒后驱动自己删掉，Windows 把显示器恢复原样。做出来的那块的 GUID 记在设置文件夹的 `virtual-display.txt` 里，删掉后才删记录；
+  启动时有记录（崩溃时别的程序让驱动一直醒着）就先删掉那块。
+- **别的程序的虚拟显示器**：有别的程序的虚拟显示器亮着（`ROOT\DISPLAY` 适配器上有不是我们的活动路径，比如 Vibepollo 自己的 Sunshine Virtual Display Driver
+  正在串流）就不做（`busy`）：两个程序会抢着排列显示器。Vibepollo 在 Moonlight 断开后只是暂停会话，
+  虚拟屏和排列都留着等重连，这时也算在用。
+- **同一个观众同一块屏**：GUID 是 sha256("HdrCast virtual display\0" + 观众的身份) 的前 16 字节（身份是设备密钥，没有就是 peer id），序列号是 "H" + 12 个十六进制数；
+  Windows 按它记住那块屏的设置（比如 HDR 下 SDR 内容的亮度）。
+- **观众的屏幕**：mpv 说播放器在哪块屏上（`display-names`：Windows 是 GDI 名，Mac 是产品名）和缩放（`display-hidpi-scale`）；大小、刷新率、HDR 取观众自己的显示器列表里那一块
+  （Windows：DXGI 的像素；Mac：Quartz 当前模式的像素大小、NSScreen 的 EDR 余量 > 1 算 HDR），找不到就用 mpv 的 `display-width/height/fps`。
+  再整理成主播会做的样子：偶数、640～8192、23～500 Hz（不知道就 60）、缩放取最近的 Windows 档位（100、125、…、500）。屏幕 1 s 不变才量，
+  日志 `[control] the player is on a screen of 3024x1964 at 120 Hz, scaled 200 %, HDR`。
+- **观众什么时候要**：开关开着、在控制模式里、拿到控制权、主播说能做，就要一次（每次重新拿到控制权再要一次；分享着虚拟屏时播放器挪到别的屏上，就按新屏再要一次）。
+  用户自己点了别的显示器、或者主播做不了，就不再自己要（悬浮窗写原因，灰色）。主播分享出它时，播放器全屏一次。悬浮窗的显示器那一栏最后多一个 **虚拟显示器**，
+  点它就要（按这块屏）。
+- **主播怎么做**（一次一个，拿着两路流的启动锁）：打开驱动、看协议、开始 ping、记下各显示器的位置、让 NVIDIA 显卡画它（NVENC 在那块卡上编码；
+  `SET_RENDER_ADAPTER`）、ADD、等它出现（≤ 6 s），然后一次 `ChangeDisplaySettingsEx` 应用：它的模式（刷新率取最近的）、它在 (0,0) 当主屏、别的显示器整体平移，
+  让最靠左上的角落正好在它的右下角（只碰一个角：鼠标从边上走不过去，"isolated"）。再设缩放（DISPLAYCONFIG 未公开的 DPI 读写）和 HDR（`SET_HDR_STATE`，
+  旧系统 `SET_ADVANCED_COLOR_STATE`）；主播设了"始终 SDR"就做 SDR 的。然后等 DXGI 按它的大小列出它、并且 0.5 s 不变（≤ 5 s：刚出现的屏 Windows 还在设模式、缩放和 HDR，
+  采集引擎打不开就会退出；一直没列出来就删掉它，回答 failed；不是 NVIDIA 在画它时日志说一句，画面要在两块显卡之间拷贝），两路流在它上面重启，用它自己的大小
+  （不按"分辨率"缩小），指针限制在它上面。`sender.json` 里选的显示器不变（它不保存）。日志 `[virtual] making a virtual display for <观众>: <模式>`、
+  `[control] <观众> switched the shared display to a virtual display like their screen (<模式>)`。同一个观众换了模式就重做（REMOVE 再 ADD），一样就留着。
+- **同时只有一块**：别的观众在用时，再有人要就拒绝（`taken`）。
+- **什么时候删**：控制着的观众选了别的显示器（流先过去再删）；做它的观众不再控制这台电脑 15 s 后（断开、交还控制；15 s 内回来的拿回同一块）；主播关掉开关时马上；
+  停止分享、退出 HdrCast 时。顺序：两路流先回到设置里选的显示器（每次启动都等旧引擎停下，所以没有引擎还在采要消失的屏），再 REMOVE、等它消失（≤ 4 s），
+  Windows 2 s 内没自己恢复原来的排列就按记下的位置摆回去；重读显示器列表，DXGI 顺序里号码变了的流再重启一次。日志 `[virtual] removing <观众>'s virtual display ...: <原因>`。
+- **HDR 下桌面的亮度**：虚拟屏开着 HDR 时，桌面这些 SDR 内容有多亮，听 Windows 给这块屏的"SDR 内容亮度"（设置 → 系统 → 屏幕 → HDR）。
+  Windows 按显示器的身份记住它（`MonitorDataStore` 里的 `SDRWhiteLevel`）；每个观众的虚拟屏身份固定，观众那边桌面偏暗或发白时，在主播上调一次就一直这样。
+- **别的显示器上的窗口**：观众的鼠标只在虚拟屏里，够不着别的屏上的窗口（比如新开的程序出现在它上次待的屏上）。可以在主播上用在虚拟屏上放按钮的移窗工具：
+  SudoVDA 的显示器在设备路径里带 EDID 厂商码 SMK（`\\?\DISPLAY#SMK…`），这类工具按它认出虚拟屏，HdrCast 不用配合。
+- **报文**（§9.2 的 'D' / 'd'）：列表的标志 bit1 = 能做虚拟显示器，bit4～6 = 为什么不能或上次为什么没做（1 off 主播没开，2 noDriver 没有驱动，3 busy 别的程序的虚拟屏亮着，
+  4 failed 做失败，5 taken 别的观众在用）；做好的虚拟显示器在列表里的 id 是 0xfe（占第 8 个位置）。要虚拟显示器的选择（17 字节）：
+  版本 2、序号 u32、0xfe、宽 u16、高 u16、刷新率 mHz u32、缩放 % u16、标志（bit0 = HDR）。主播分享 0xfe 并且大小就是要的那样、被拒绝、或 20 s 后，悬浮窗不再写"正在切换…"。
+- **兼容**：旧观众只看 bit0，把虚拟显示器当成一块叫 "Virtual display" 的普通显示器（能选回它）；旧主播从不设 bit1，就没有这个按钮。
+- **实测**（2026-12-17，主播和观众在同一台 Windows 上，SudoVDA 协议 0.2.1，RTX 4090 + 三块显示器，输入不注入）：观众的屏幕量成
+  3840x2160、240 Hz、150 %、HDR；要了 2.4 s 后主播就在分享它（做屏 0.15 s、排列 1.2 s、缩放和 HDR、等稳定 0.6 s），NVIDIA 在画，NVENC 零拷贝；
+  观众自动全屏、HDR 直通。第一次打开 HDR 时观众停了约 2.8 s 等关键帧，再做同一块屏时 Windows 记得缩放和 HDR，几乎不停。选回物理屏：流先过去、
+  不到 0.5 s 删掉，Windows 自己把排列恢复原样；再选回来还是同一个 `\\.\DISPLAYn`；交还控制 15 s 后删掉，排列和之前逐项一样。在虚拟屏上放按钮的移窗工具
+  认出了它，删掉后它也退出。**还没验证**：Mac 观众（刘海屏全屏时用的是刘海下面的区域，画面会略缩小一点）、真的鼠标输入、播放器换屏、崩溃后看门狗删屏、
+  别的程序在用、两个观众、旧观众、HDR 下的桌面亮度。见 windows-checklist §25、macos-checklist §22。
 
 ## 10. macOS（0.3.0 起；Mac 版在 `fix/macos-first-run` 分支，观看已在真机上验证）
 

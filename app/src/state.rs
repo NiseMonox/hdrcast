@@ -93,6 +93,9 @@ pub struct Inner {
     /// Counts changes to `access` the page did not make itself (a request answered with "always", a device
     /// that renamed itself), so the page knows to fetch the rules again.
     pub access_rev: u64,
+    /// The virtual display a viewer in control had made, while both streams share it in place of the display the
+    /// settings choose (docs/design.md §9.4): its device name. Never saved.
+    pub virtual_output: Option<String>,
 }
 
 pub struct AppState {
@@ -120,6 +123,8 @@ pub struct AppState {
     pub overlay: crate::overlay::Overlay,
     /// The clipboard shared while a viewer controls the host, by the host's control hub and the viewer's link.
     pub clipboard_sync: Arc<crate::clipboard_sync::ClipboardSync>,
+    /// The virtual display a viewer in control may have made (docs/design.md §9.4).
+    pub virtual_displays: crate::virtual_display::VirtualDisplays,
 }
 
 impl AppState {
@@ -150,6 +155,7 @@ impl AppState {
             clipboard: ClipboardInviteWatcher::new(),
             access: AccessSettings::load(),
             access_rev: 0,
+            virtual_output: None,
         };
         Self {
             logs,
@@ -168,6 +174,7 @@ impl AppState {
             probe: Default::default(),
             overlay: Default::default(),
             clipboard_sync,
+            virtual_displays: Default::default(),
         }
     }
 
@@ -247,6 +254,28 @@ pub fn selected_output<'a>(sender: &SenderSettings, outputs: &'a [OutputInfo]) -
     resolve_output(outputs, sender.output_index, &sender.output_device_name, &sender.output_friendly_name)
 }
 
+/// The display both streams capture: the virtual display a viewer in control had made while it is shared
+/// (docs/design.md §9.4), otherwise the one the settings choose.
+pub fn shared_output(inner: &Inner) -> Option<&OutputInfo> {
+    inner
+        .virtual_output
+        .as_deref()
+        .and_then(|name| inner.outputs.iter().find(|o| o.device_name.eq_ignore_ascii_case(name)))
+        .or_else(|| selected_output(&inner.sender, &inner.outputs))
+}
+
+/// The size `output` is streamed at: a virtual display at its own (it was made just like the viewer's screen), any
+/// other display as the settings scale it.
+pub fn stream_size(inner: &Inner, output: &OutputInfo) -> (u32, u32) {
+    let is_virtual = inner.virtual_output.as_deref().is_some_and(|name| output.device_name.eq_ignore_ascii_case(name));
+    if is_virtual {
+        let even = |n: i32| u32::try_from(n).unwrap_or(0) & !1;
+        (even(output.width), even(output.height))
+    } else {
+        inner.sender.resolve_size(output.width, output.height)
+    }
+}
+
 /// Points the settings at the display they resolve to, so index and names agree again.
 pub fn adopt_output(sender: &mut SenderSettings, outputs: &[OutputInfo]) {
     if let Some(o) = selected_output(sender, outputs) {
@@ -277,10 +306,11 @@ pub fn outputs_view(outputs: &[OutputInfo]) -> Value {
 }
 
 /// What a session started now would send: shown under the display picker and in the action bar.
-pub fn plan_view(sender: &SenderSettings, outputs: &[OutputInfo]) -> Value {
-    let Some(o) = selected_output(sender, outputs) else { return Value::Null };
+pub fn plan_view(inner: &Inner) -> Value {
+    let sender = &inner.sender;
+    let Some(o) = shared_output(inner) else { return Value::Null };
     let hdr = o.hdr && sender.hdr_mode == HdrMode::Auto;
-    let (width, height) = sender.resolve_size(o.width, o.height);
+    let (width, height) = stream_size(inner, o);
     let note = if o.hdr && sender.hdr_mode == HdrMode::ForceSdr {
         "The monitor is in HDR mode, streaming SDR anyway."
     } else if !o.hdr && sender.hdr_mode == HdrMode::Auto {

@@ -235,6 +235,17 @@ round, for using the other computer: nothing is buffered and nothing is sent twi
   a moment while the sharer sends a keyframe. The sound is plain PCM, played by HdrCast from a 30 ms buffer.
 - **Sound (0.3.15).** The viewer reorders audio packets within the 30 ms buffer and blends the sound on either side
   of a gap to reduce clicks. Longer losses can still cause brief silence.
+- **Virtual display (0.3.16, Windows sharer).** Like the virtual main display of Apollo and Vibepollo: once you have
+  control, the sharer makes a display just like your screen (resolution, refresh rate, scaling, HDR), makes it its main
+  display with its other displays moved aside, and shares it; your player goes full screen, one pixel for one pixel.
+  The sharer switches it on under **Share → Control Mode → Virtual display** (off by default, as it rearranges the
+  displays) and needs the SudoVDA driver (SudoMaker's, which Apollo installs). The viewer's switch is under **Watch →
+  Connection** in control mode (on by default); the overlay's display list has a **Virtual display** button too. It goes
+  15 s after you stop controlling, when you pick another display, or when the sharer stops sharing, and the displays
+  are as they were. One viewer at a time; not while another program's virtual display is on (Vibepollo streaming, say).
+  Windows on the sharer's other displays are out of your reach: a window-moving tool on the sharer that recognises
+  SudoVDA displays (EDID maker code SMK) can bring them over. Tried on one PC (sharer and viewer on the same Windows machine), not yet from a Mac
+  ([docs/macos-checklist.md](docs/macos-checklist.md) step 22).
 - **Measured** (one PC, screen to screen, docs/design.md §11.5): 1080p at 120 fps 14.5 ms (median), with packets lost
   15.1 ms; 4K HDR at 120 fps 21.3 ms. Over a real network add the one-way delay.
 - **Best on a LAN or a short, clean path.** On a lossy line (across the border into China, say) it freezes more often:

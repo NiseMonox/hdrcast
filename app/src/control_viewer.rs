@@ -7,16 +7,19 @@
 //! has Ctrl), and as mpv reports Command, Option and Control only together with another key, the system's own
 //! reading of them is sent too while the player has the keyboard (held by themselves, pressed alone). While this
 //! viewer controls the host, the host also says which displays it has, and the panel over the player can have it
-//! share another one (`hdrcast_control::displays`); and the clipboard is shared with the host (`clipboard_sync.rs`),
-//! this computer's being read only while the player has the keyboard.
+//! share another one (`hdrcast_control::displays`), or a virtual display made just like the screen the player is on,
+//! which is then shown full screen (docs/design.md §9.4); and the clipboard is shared with the host
+//! (`clipboard_sync.rs`), this computer's being read only while the player has the keyboard.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use hdrcast_capture::virtual_display::VirtualMode;
+use hdrcast_capture::OutputInfo;
 use hdrcast_control::clipboard as clips;
-use hdrcast_control::displays::{self, ViewerDisplays};
+use hdrcast_control::displays::{self, ViewerDisplays, VirtualSpec, VIRTUAL};
 use hdrcast_control::{keys, ControlState, Mods, ViewerControl};
 use hdrcast_media::receiver::mpv_ipc::{observed, MpvIpcMessage, MpvIpcMessageKind};
 use serde_json::{json, Value};
@@ -36,6 +39,18 @@ struct Osd {
     right: f64,
     top: f64,
     bottom: f64,
+}
+
+/// The screen the player is on, as the player says.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Screen {
+    width: f64,
+    height: f64,
+    fps: f64,
+    /// 1 = not scaled; 2 on a Retina display.
+    scale: f64,
+    /// GDI names on Windows ("\\.\DISPLAY1"), product names on a Mac.
+    names: Vec<String>,
 }
 
 #[derive(Default)]
@@ -66,7 +81,27 @@ struct Inner {
     /// The log says Caps Lock went to the host (once per session).
     caps_noted: bool,
     last_state: Option<ControlState>,
+    /// The screen the player is on, and since when it is as it is (measured once it stays put).
+    screen: Screen,
+    screen_changed: Option<Instant>,
+    measuring: bool,
+    /// A virtual display like that screen (docs/design.md §9.4).
+    spec: Option<VirtualSpec>,
+    /// The user wants one whenever this viewer controls the host (the Watch page's switch, in control mode).
+    virtual_wanted: bool,
+    /// What was asked for since this viewer last got control (None: nothing yet).
+    virtual_asked: Option<VirtualSpec>,
+    /// That ask is waiting for the host's answer.
+    virtual_waiting: bool,
+    /// The user picked another display, or the host could not make one: not asked for again by itself.
+    virtual_declined: bool,
+    /// The player went full screen for the virtual display being shared.
+    fullscreen_done: bool,
 }
+
+/// How long the player's screen has to stay the same before it is measured: moving the window across screens says
+/// several in a row.
+const SCREEN_SETTLE: Duration = Duration::from_secs(1);
 
 /// Keys with a modifier that the system's reading never showed before saying in the log that it does not.
 const UNREAD_MODIFIERS_NOTE_AFTER: u8 = 3;
@@ -83,10 +118,11 @@ pub struct ViewerControlLink {
 }
 
 impl ViewerControlLink {
-    /// `clipboard`: the app's, shared with the host while this viewer controls it.
-    pub fn start(send: SendFn, log: LogFn, clipboard: Option<Arc<ClipboardSync>>) -> Arc<Self> {
+    /// `clipboard`: the app's, shared with the host while this viewer controls it. `virtual_wanted`: have the host
+    /// share a virtual display like this screen whenever this viewer controls it (§9.4).
+    pub fn start(send: SendFn, log: LogFn, clipboard: Option<Arc<ClipboardSync>>, virtual_wanted: bool) -> Arc<Self> {
         let link = Arc::new(Self {
-            inner: Mutex::new(Inner::default()),
+            inner: Mutex::new(Inner { virtual_wanted, ..Inner::default() }),
             send,
             log,
             clipboard: clipboard.map(|sync| {
@@ -130,6 +166,21 @@ impl ViewerControlLink {
         inner.modifiers_noted = false;
         inner.shift_noted = false;
         inner.caps_noted = false;
+        // asked again in the new session, unless the user had picked another display
+        inner.virtual_asked = None;
+        inner.virtual_waiting = false;
+        inner.fullscreen_done = false;
+    }
+
+    /// The user switched the virtual display on or off (the Watch page): from the next time this viewer gets control
+    /// (and at once when it has control and the host shares something else).
+    pub fn set_virtual_wanted(&self, wanted: bool) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.virtual_wanted != wanted {
+            inner.virtual_wanted = wanted;
+            inner.virtual_declined = false;
+            inner.virtual_asked = None;
+        }
     }
 
     /// The user asks for control (true) or gives it back to just watch (false).
@@ -164,8 +215,12 @@ impl ViewerControlLink {
         }
     }
 
-    /// The user wants the host to share its display `id` (from the host's list). The error is a sentence to show.
+    /// The user wants the host to share its display `id` (from the host's list; [`VIRTUAL`]: a virtual display like
+    /// this screen). The error is a sentence to show.
     pub fn pick_display(&self, id: u8) -> Result<(), String> {
+        if id == VIRTUAL {
+            return self.pick_virtual();
+        }
         let now = self.now_us();
         let name = {
             let mut guard = self.inner.lock().unwrap();
@@ -175,10 +230,71 @@ impl ViewerControlLink {
             if !displays.pick(id, now) {
                 return Err("The host has no such display.".to_string());
             }
+            // the user's choice: no virtual display is asked for by itself any more
+            inner.virtual_declined = true;
+            inner.virtual_waiting = false;
             displays.list().and_then(|l| l.displays.iter().find(|d| d.id == id)).map(|d| d.name.clone()).unwrap_or_default()
         };
         (self.log)(&format!("[control] asked the host to share its display {name}"));
         Ok(())
+    }
+
+    /// The user wants a virtual display like this screen shared (§9.4). The error is a sentence to show.
+    fn pick_virtual(&self) -> Result<(), String> {
+        let now = self.now_us();
+        let spec = {
+            let mut guard = self.inner.lock().unwrap();
+            let inner = &mut *guard;
+            let granted = inner.control.as_ref().is_some_and(ViewerControl::granted);
+            let spec = inner.spec.ok_or("The player's screen has not been measured yet.")?;
+            let displays = inner.displays.as_mut().filter(|_| granted).ok_or("Only while you control the host.")?;
+            if !displays.pick_virtual(spec, now) {
+                return Err("The host cannot make a virtual display.".to_string());
+            }
+            inner.virtual_asked = Some(spec);
+            inner.virtual_waiting = true;
+            inner.virtual_declined = false;
+            spec
+        };
+        (self.log)(&format!("[control] asked the host for a virtual display like this screen ({})", describe(&spec)));
+        Ok(())
+    }
+
+    /// Measures the screen the player is on, once the player has said which one it is and that stayed so for
+    /// [`SCREEN_SETTLE`] (on a thread of its own: a Mac asks its main thread). Call it from time to time.
+    pub fn refresh_screen(self: &Arc<Self>) {
+        let screen = {
+            let mut inner = self.inner.lock().unwrap();
+            match inner.screen_changed {
+                Some(at) if at.elapsed() >= SCREEN_SETTLE && !inner.measuring => {
+                    inner.screen_changed = None;
+                    inner.measuring = true;
+                    inner.screen.clone()
+                }
+                _ => return,
+            }
+        };
+        let me = self.clone();
+        let measuring = thread::Builder::new().name("screen".into()).spawn(move || {
+            let outputs = hdrcast_capture::enumerate_outputs().unwrap_or_default();
+            let spec = screen_spec(&screen, &outputs);
+            let news = {
+                let mut inner = me.inner.lock().unwrap();
+                inner.measuring = false;
+                // moved again meanwhile: measured again
+                let news = inner.screen_changed.is_none() && inner.spec != spec;
+                if inner.screen_changed.is_none() {
+                    inner.spec = spec;
+                }
+                news
+            };
+            if let Some(spec) = spec.filter(|_| news) {
+                (me.log)(&format!("[control] the player is on a screen of {}", describe(&spec)));
+            }
+        });
+        if measuring.is_err() {
+            self.inner.lock().unwrap().measuring = false;
+        }
     }
 
     /// The host's displays for the page while this viewer controls it (null otherwise): the list, the one shared and
@@ -193,9 +309,27 @@ impl ViewerControlLink {
         let shown: Vec<Value> = list
             .displays
             .iter()
-            .map(|d| json!({ "id": d.id, "name": d.name, "width": d.width, "height": d.height, "hz": d.refresh_hz, "hdr": d.hdr }))
+            .map(|d| {
+                json!({
+                    "id": d.id, "name": d.name, "width": d.width, "height": d.height, "hz": d.refresh_hz, "hdr": d.hdr,
+                    "virtual": d.id == VIRTUAL,
+                })
+            })
             .collect();
-        json!({ "list": shown, "shared": list.shared, "pending": pending })
+        json!({
+            "list": shown,
+            "shared": list.shared,
+            "pending": pending,
+            // a virtual display like this screen (§9.4): whether the host can make one, why not, and this screen
+            "virtual": {
+                "offered": list.virtual_offered,
+                "problem": list.virtual_problem.map(|p| p.name()),
+                "screen": inner.spec.map(|s| json!({
+                    "width": s.width, "height": s.height, "hz": (s.refresh_mhz + 500) / 1000, "scale": s.scale_percent, "hdr": s.hdr,
+                })),
+                "wanted": inner.virtual_wanted,
+            },
+        })
     }
 
     /// A (re)started mpv is reachable: ask who we are in it; its input section has to be defined again.
@@ -245,6 +379,23 @@ impl ViewerControlLink {
                 }
                 Some("property-change") => {
                     let number = |v: &Value, key: &str| v.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+                    let screen = &mut inner.screen;
+                    let before = screen.clone();
+                    match msg.name.as_deref() {
+                        Some(observed::DISPLAY_WIDTH) => screen.width = msg.data.as_f64().unwrap_or(0.0),
+                        Some(observed::DISPLAY_HEIGHT) => screen.height = msg.data.as_f64().unwrap_or(0.0),
+                        Some(observed::DISPLAY_FPS) => screen.fps = msg.data.as_f64().unwrap_or(0.0),
+                        Some(observed::DISPLAY_SCALE) => screen.scale = msg.data.as_f64().unwrap_or(0.0),
+                        Some(observed::DISPLAY_NAMES) => {
+                            screen.names =
+                                msg.data.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+                        }
+                        _ => {}
+                    }
+                    if *screen != before {
+                        inner.screen_changed = Some(Instant::now());
+                        return;
+                    }
                     match msg.name.as_deref() {
                         Some(observed::FOCUSED) => {
                             inner.focused = msg.data.as_bool();
@@ -290,6 +441,7 @@ impl ViewerControlLink {
         let mut modifier_note = None;
         let mut shift_note = None;
         let mut caps_note = None;
+        let virtual_note;
         let mut clip_notes = Vec::new();
         let (datagram, pick, clips) = {
             let mut guard = self.inner.lock().unwrap();
@@ -348,6 +500,8 @@ impl ViewerControlLink {
                     ControlState::Off => "[control] off",
                 });
             }
+            // a virtual display like this screen (§9.4)
+            virtual_note = Self::virtual_display(inner, granted, now);
             // the host only talks about its displays to whoever controls it
             let pick = match inner.displays.as_mut() {
                 Some(displays) if granted => displays.poll(now),
@@ -370,12 +524,68 @@ impl ViewerControlLink {
         for line in [note, modifier_note, shift_note, caps_note].into_iter().flatten() {
             (self.log)(line);
         }
+        if let Some(line) = virtual_note {
+            (self.log)(&line);
+        }
         for line in clip_notes {
             (self.log)(&line);
         }
         for datagram in [datagram, pick].into_iter().flatten().chain(clips) {
             (self.send)(&datagram);
         }
+    }
+
+    /// A virtual display like this screen (§9.4): asked for once this viewer has control and the host can make one
+    /// (and again when the player moved to another screen while it is shared), unless the user picked another display
+    /// or the host could not; the player goes full screen when it is shared. What to say in the log.
+    fn virtual_display(inner: &mut Inner, granted: bool, now: i64) -> Option<String> {
+        if !granted {
+            // asked for again the next time control comes
+            inner.virtual_asked = None;
+            inner.virtual_waiting = false;
+            inner.fullscreen_done = false;
+            return None;
+        }
+        let displays = inner.displays.as_mut()?;
+        let list = displays.list()?;
+        let shared = list.shared == Some(VIRTUAL);
+        let (offered, problem) = (list.virtual_offered, list.virtual_problem);
+        let mut note = None;
+        // the answer to an ask
+        if inner.virtual_waiting && displays.pending().is_none() {
+            inner.virtual_waiting = false;
+            if shared {
+                note = Some("[control] the host shares a virtual display like this screen".to_string());
+            } else {
+                inner.virtual_declined = true;
+                note = Some(format!(
+                    "[control] the host did not make a virtual display ({})",
+                    problem.map_or("no answer", |p| p.name())
+                ));
+            }
+        }
+        if inner.virtual_wanted && !inner.virtual_declined && !inner.virtual_waiting && displays.pending().is_none() {
+            if let Some(spec) = inner.spec {
+                let ask = match inner.virtual_asked {
+                    None => offered,
+                    Some(asked) => asked != spec && shared,
+                };
+                if ask && displays.pick_virtual(spec, now) {
+                    inner.virtual_asked = Some(spec);
+                    inner.virtual_waiting = true;
+                    note = Some(format!("[control] asked the host for a virtual display like this screen ({})", describe(&spec)));
+                }
+            }
+        }
+        // shown full screen, once each time it comes
+        if !shared {
+            inner.fullscreen_done = false;
+        } else if !inner.fullscreen_done {
+            if let Some(ipc) = inner.ipc.as_ref().filter(|ipc| ipc.is_connected()) {
+                inner.fullscreen_done = ipc.set_property("fullscreen", true);
+            }
+        }
+        note
     }
 
     /// Switches mpv's input section on while control is granted and off otherwise.
@@ -505,6 +715,52 @@ fn mac_modifier_bits(flags: u64) -> u8 {
     mods
 }
 
+/// A virtual display like the screen the player is on (§9.4): its size, refresh rate and HDR as this computer lists
+/// that screen (found by the name the player gives it), else as the player measures it, and its scale as the player
+/// has it; made what the host will make (an even size within what the driver takes), so that the host's display can
+/// be seen to be the one asked for.
+fn screen_spec(screen: &Screen, outputs: &[OutputInfo]) -> Option<VirtualSpec> {
+    let listed = screen.names.first().and_then(|name| {
+        outputs.iter().find(|o| o.device_name.eq_ignore_ascii_case(name) || (!o.friendly_name.is_empty() && o.friendly_name == *name))
+    });
+    let (width, height, hz, hdr) = match listed {
+        Some(o) => (f64::from(o.width), f64::from(o.height), o.refresh_rate, o.hdr),
+        None => (screen.width, screen.height, screen.fps, false),
+    };
+    if !(width >= 1.0 && height >= 1.0) {
+        return None;
+    }
+    let hz = if hz.is_finite() && hz > 0.0 { hz } else { screen.fps };
+    let scale = if screen.scale.is_finite() && screen.scale > 0.0 { screen.scale } else { 1.0 };
+    let mode = VirtualMode {
+        width: width.round() as u32,
+        height: height.round() as u32,
+        refresh_mhz: if hz.is_finite() && hz > 0.0 { (hz * 1000.0).round() as u32 } else { 0 },
+        scale_percent: (scale * 100.0).round() as u32,
+        hdr,
+    }
+    .sanitized();
+    Some(VirtualSpec {
+        width: u16::try_from(mode.width).ok()?,
+        height: u16::try_from(mode.height).ok()?,
+        refresh_mhz: mode.refresh_mhz,
+        scale_percent: u16::try_from(mode.scale_percent).ok()?,
+        hdr: mode.hdr,
+    })
+}
+
+/// "3024x1964 at 120 Hz, scaled 200 %, HDR"
+fn describe(spec: &VirtualSpec) -> String {
+    VirtualMode {
+        width: u32::from(spec.width),
+        height: u32::from(spec.height),
+        refresh_mhz: spec.refresh_mhz,
+        scale_percent: u32::from(spec.scale_percent),
+        hdr: spec.hdr,
+    }
+    .describe()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -535,5 +791,47 @@ mod tests {
         assert!(mac_caps_lock(0x001F_0100), "with every modifier and the numeric pad");
         // Shift, Control, Option, Command and the numeric pad are not it
         assert!(!mac_caps_lock(0x001E_002B | 0x0020_0000 | 0x0000_0100));
+    }
+
+    fn output(device_name: &str, friendly_name: &str, width: i32, height: i32, hz: f64, hdr: bool) -> OutputInfo {
+        OutputInfo {
+            device_name: device_name.to_string(),
+            friendly_name: friendly_name.to_string(),
+            width,
+            height,
+            refresh_rate: hz,
+            hdr,
+            ..OutputInfo::default()
+        }
+    }
+
+    #[test]
+    fn the_screen_is_measured_as_this_computer_lists_it_and_scaled_as_the_player_says() {
+        let outputs = [
+            output(r"\\.\DISPLAY1", "AW2523HF", 1920, 1080, 360.0, false),
+            output(r"\\.\DISPLAY2", "AW3225QF", 3840, 2160, 239.99, true),
+        ];
+        // a PC: by its GDI name, HDR as listed, 150 %
+        let pc = Screen { width: 3840.0, height: 2160.0, fps: 240.0, scale: 1.5, names: vec![r"\\.\DISPLAY2".to_string()] };
+        assert_eq!(
+            screen_spec(&pc, &outputs),
+            Some(VirtualSpec { width: 3840, height: 2160, refresh_mhz: 239_990, scale_percent: 150, hdr: true })
+        );
+        // a Mac: by its product name, in pixels, Retina
+        let mac_outputs = [output("", "Built-in Retina Display", 3024, 1964, 120.0, true)];
+        let mac = Screen { width: 1512.0, height: 982.0, fps: 120.0, scale: 2.0, names: vec!["Built-in Retina Display".to_string()] };
+        assert_eq!(
+            screen_spec(&mac, &mac_outputs),
+            Some(VirtualSpec { width: 3024, height: 1964, refresh_mhz: 120_000, scale_percent: 200, hdr: true })
+        );
+        // a screen the list does not have: as the player measures it, an even size, SDR
+        let other = Screen { width: 1365.0, height: 767.0, fps: 59.94, scale: 1.0, names: vec!["elsewhere".to_string()] };
+        assert_eq!(
+            screen_spec(&other, &outputs),
+            Some(VirtualSpec { width: 1364, height: 766, refresh_mhz: 59_940, scale_percent: 100, hdr: false })
+        );
+        // nothing said yet
+        assert_eq!(screen_spec(&Screen::default(), &outputs), None);
+        assert_eq!(describe(&screen_spec(&pc, &outputs).unwrap()), "3840x2160 at 239.99 Hz, scaled 150 %, HDR");
     }
 }
