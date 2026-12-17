@@ -233,6 +233,8 @@ round, for using the other computer: nothing is buffered and nothing is sent twi
   peer-to-peer path. The viewer puts the pictures together and writes each one straight into mpv (no cache, one decoder
   thread: mpv's default of four held three pictures back). A picture that cannot be put together freezes the picture for
   a moment while the sharer sends a keyframe. The sound is plain PCM, played by HdrCast from a 30 ms buffer.
+- **Sound (0.3.15).** The viewer reorders audio packets within the 30 ms buffer and blends the sound on either side
+  of a gap to reduce clicks. Longer losses can still cause brief silence.
 - **Measured** (one PC, screen to screen, docs/design.md §11.5): 1080p at 120 fps 14.5 ms (median), with packets lost
   15.1 ms; 4K HDR at 120 fps 21.3 ms. Over a real network add the one-way delay.
 - **Best on a LAN or a short, clean path.** On a lossy line (across the border into China, say) it freezes more often:

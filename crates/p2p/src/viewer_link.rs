@@ -15,7 +15,7 @@ use hdrcast_core::GroupKeys;
 
 use crate::control_packet::{self, PeerRole};
 use crate::link_base::{LinkAddresses, LinkCore, LinkEvents};
-use crate::peer_session::{LinkState, PeerSession};
+use crate::peer_session::{LinkState, PeerSession, PunchStats};
 use crate::side_channel;
 use crate::srt_monitor::{Lateness, SrtMonitor, SrtStats};
 use crate::udp_channel::{mono_clock, UdpChannel};
@@ -148,6 +148,10 @@ impl ViewerLink {
         self.inner.session().map(|s| s.reason()).unwrap_or_default()
     }
 
+    pub fn punch_stats(&self) -> PunchStats {
+        self.inner.session().map(|s| s.punch_stats()).unwrap_or_default()
+    }
+
     pub fn path(&self) -> Option<SocketAddr> {
         self.inner.session().and_then(|s| s.selected())
     }
@@ -185,12 +189,14 @@ impl ViewerLink {
 
     /// Begins (or restarts with a new session id) punching towards the host's candidates.
     pub fn start_session<S: AsRef<str>>(&self, sid: &str, host_candidates: &[S]) -> Result<(), InvalidIdError> {
-        let next = PeerSession::new(self.inner.core.keys(), sid, PeerRole::Viewer, mono_clock::now_us())?;
+        let mut next = PeerSession::new(self.inner.core.keys(), sid, PeerRole::Viewer, mono_clock::now_us())?;
         next.add_remote_candidates(host_candidates);
         let previous = {
             let mut state = lock(&self.inner.state);
             state.reported = LinkState::Punching;
-            if state.session.as_ref().is_none_or(|s| s.sid() != sid) {
+            if let Some(current) = state.session.as_ref().filter(|s| s.sid() == sid) {
+                next.continue_punch_stats(current);
+            } else {
                 state.srt = Arc::new(SrtMonitor::receiving());
             }
             state.session.replace(Arc::new(next))
@@ -364,7 +370,40 @@ impl LinkEvents for Inner {
 
     fn on_tick(&self, now_us: i64) {
         let Some(session) = self.session() else { return };
-        self.core.send_all(&session.tick(now_us));
+        self.core.send_tick(&session, now_us);
         self.report();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control_packet::ControlType;
+    use hdrcast_core::group::keys;
+
+    #[test]
+    fn punch_stats_follow_the_session_id_and_count_only_authenticated_handshakes() {
+        let keys = GroupKeys::new(&[7; 32]).unwrap();
+        let addresses = LinkAddresses { ipv4_bind: None, ..LinkAddresses::default() };
+        let link = ViewerLink::new(&keys, &addresses, 0).unwrap();
+        let sid = keys::new_id();
+        let candidate = "[::1]:12345";
+        let from = candidate.parse().unwrap();
+        let packet = |kind| control_packet::build(kind, PeerRole::Host, &keys::id_bytes_of(&sid).unwrap(), 2, 1, &keys.punch_key(&sid));
+
+        link.start_session(&sid, &[candidate]).unwrap();
+        let mut invalid = packet(ControlType::Punch);
+        invalid[control_packet::MAC_OFFSET] ^= 1;
+        link.inner.on_control(&invalid, from);
+        link.inner.on_control(&packet(ControlType::Keepalive), from);
+        link.inner.on_control(&packet(ControlType::Punch), from);
+        link.start_session(&sid, &[candidate]).unwrap(); // after a late answer
+        link.inner.on_control(&packet(ControlType::PunchAck), from);
+        assert_eq!(link.state(), LinkState::Connected);
+        link.inner.on_control(&packet(ControlType::PunchAck), from);
+        assert_eq!(link.punch_stats().to_string(), "PUNCH sent=0 received=1, PUNCH_ACK received=1");
+
+        link.start_session(&keys::new_id(), &[candidate]).unwrap();
+        assert_eq!(link.punch_stats(), PunchStats::default());
     }
 }

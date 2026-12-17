@@ -581,11 +581,12 @@ fn without_a_signaling_server_both_sides_say_so_keep_trying_and_stop_promptly() 
     ts.close();
 }
 
-// ---- a port forwarded by hand (docs/network.md §1.1) ----------------------------------------------------------
+// ---- public IPv4 mappings and ports forwarded by hand (docs/network.md §1.1) --------------------------------
 
-/// Stands in for the signaling server's UDP echo on loopback: says every request came from `seen`.
+/// Stands in for the signaling server's UDP echo on loopback. The mapping may change while the host runs.
 struct EchoSaying {
     port: u16,
+    seen: Arc<Mutex<SocketAddr>>,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -598,6 +599,8 @@ impl EchoSaying {
         let port = socket.local_addr().unwrap().port();
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
+        let seen = Arc::new(Mutex::new(seen));
+        let mapping = seen.clone();
         let thread = thread::spawn(move || {
             let mut buffer = [0u8; 512];
             while !stopping.load(Ordering::SeqCst) {
@@ -608,11 +611,11 @@ impl EchoSaying {
                 let request = &buffer[..n];
                 if request.len() == 8 + echo_protocol::NONCE_LENGTH && request.starts_with(b"HDRCECHO") {
                     let nonce: [u8; echo_protocol::NONCE_LENGTH] = request[8..].try_into().unwrap();
-                    let _ = socket.send_to(&echo_protocol::build_reply(&nonce, seen), from);
+                    let _ = socket.send_to(&echo_protocol::build_reply(&nonce, *mapping.lock().unwrap()), from);
                 }
             }
         });
-        EchoSaying { port, stop, thread: Some(thread) }
+        EchoSaying { port, seen, stop, thread: Some(thread) }
     }
 }
 
@@ -623,6 +626,129 @@ impl Drop for EchoSaying {
             let _ = thread.join();
         }
     }
+}
+
+#[test]
+fn a_changed_public_mapping_replaces_the_old_one_in_the_live_record() {
+    let Some(server) = SignalServer::try_start("a_changed_public_mapping_replaces_the_old_one_in_the_live_record") else { return };
+    let group = new_group(&server, "host");
+    let watcher = SignalingClient::for_group(&group).unwrap();
+    let log: Log = Arc::new(Mutex::new(Vec::new()));
+    let ts = SwitchableStream::new();
+    let old = "203.0.113.7:42484";
+    let new = "203.0.113.8:43099";
+    let echo = EchoSaying::start(old.parse().unwrap());
+    let host = P2pHost::new(
+        P2pHostOptions {
+            group,
+            addresses: Some(loopback_v4()),
+            echo_port: echo.port,
+            echo_interval_ms: 500,
+            heartbeat_ms: 500,
+            map_router_port: false,
+            ..P2pHostOptions::default()
+        },
+        Box::new(ts.clone()),
+        logger(&log),
+    );
+    host.start().unwrap();
+    assert!(wait_for(|| host.status().starts_with("Live"), 8000), "{}", dump(&log));
+    let lan = format!("127.0.0.1:{}", host.ipv4_port().unwrap());
+    let advertised = |mapping: &str| {
+        watcher.get_live(&never()).is_ok_and(|live| live.len() == 1 && live[0].record.candidates == [lan.as_str(), mapping])
+    };
+    assert!(advertised(old), "{}", dump(&log));
+    *echo.seen.lock().unwrap() = new.parse().unwrap();
+    assert!(common::wait_for_every(250, || advertised(new), 5000), "{}", dump(&log));
+    assert_eq!(host.candidates(), [lan.as_str(), new]);
+    host.stop();
+    ts.close();
+}
+
+/// Simulates the 2026-12-14 failure. After a normal disconnect, the old path drops the peers' traffic in both
+/// directions even though signaling and the UDP echo still work. Only a new mapping lets the same viewer back in.
+#[test]
+fn after_two_silent_rejoins_the_idle_host_changes_port_and_the_viewer_recovers() {
+    const TEST: &str = "after_two_silent_rejoins_the_idle_host_changes_port_and_the_viewer_recovers";
+    let Some(server) = SignalServer::try_start(TEST) else { return };
+    struct BrokenPath {
+        echo: SocketAddr,
+        blocked: AtomicBool,
+    }
+    impl hdrcast_p2p::PacketFilter for BrokenPath {
+        fn on_outbound(&self, _: SocketAddr) {}
+        fn allow_inbound(&self, from: SocketAddr) -> bool {
+            from == self.echo || !self.blocked.load(Ordering::SeqCst)
+        }
+    }
+
+    let path = Arc::new(BrokenPath { echo: server.echo_addr(), blocked: AtomicBool::new(false) });
+    let addresses = LinkAddresses { filter_v4: Some(path.clone()), ..loopback_v4() };
+    let group = new_group(&server, "host");
+    let viewer = GroupConfig::default().normalize().adopt(&group.to_invite().unwrap(), "viewer");
+    let watcher = SignalingClient::for_group(&viewer).unwrap();
+    let log: Log = Arc::new(Mutex::new(Vec::new()));
+    let ts = SwitchableStream::new();
+    let host = P2pHost::new(
+        P2pHostOptions {
+            group: group.clone(),
+            addresses: Some(addresses.clone()),
+            echo_port: server.echo_port,
+            map_router_port: false,
+            offer_low_latency: Some(Arc::new(|| true)), // real UDP sessions with no encoder or ffmpeg
+            ..P2pHostOptions::default()
+        },
+        Box::new(ts.clone()),
+        logger(&log),
+    );
+    let watch = || {
+        let session = ViewerSession::new(
+            ViewerSessionOptions {
+                group: viewer.clone(),
+                host_id: group.peer_id.clone(),
+                addresses: Some(addresses.clone()),
+                echo_port: server.echo_port,
+                map_router_port: false,
+                request_low_latency: true,
+                ..ViewerSessionOptions::default()
+            },
+            logger(&log),
+        );
+        session.start().unwrap();
+        session
+    };
+    host.start().unwrap();
+    assert!(wait_for(|| host.status().starts_with("Live"), 8000), "{}", dump(&log));
+    let old = host.ipv4_port().unwrap();
+    let first = watch();
+    assert!(wait_for(|| first.state() == ViewerSessionState::Connected, 8000), "{}", dump(&log));
+    first.stop();
+    assert!(wait_for(|| host.viewers().is_empty(), 3000), "{}", dump(&log));
+    assert_eq!(host.ipv4_port(), Some(old));
+
+    path.blocked.store(true, Ordering::SeqCst);
+    let retry = watch();
+    let failure = "viewer left (could not connect: no candidate answered";
+    assert!(wait_for(|| dump(&log).contains(failure), 22_000), "{}", dump(&log));
+    assert_eq!(host.ipv4_port(), Some(old), "one failure must not change the port");
+    assert!(wait_for(|| host.ipv4_port().is_some_and(|p| p != old), 26_000), "{}", dump(&log));
+    let new = format!("127.0.0.1:{}", host.ipv4_port().unwrap());
+    let published = || watcher.get_live(&never()).is_ok_and(|live| live.len() == 1 && live[0].record.candidates == [new.as_str()]);
+    assert!(common::wait_for_every(250, published, 5000), "{}", dump(&log));
+
+    path.blocked.store(false, Ordering::SeqCst);
+    assert!(wait_for(|| retry.state() == ViewerSessionState::Connected, 15_000), "{}", dump(&log));
+    assert!(retry.path_description().contains(&new), "{}", dump(&log));
+    let lines = dump(&log);
+    assert_eq!(lines.matches(failure).count(), 2, "{lines}");
+    // Both sides sent punches in each attempt. The filter lets no authenticated punch or reply through.
+    let silent = lines.lines().filter(|line| line.contains(" received=0, PUNCH_ACK received=0")).collect::<Vec<_>>();
+    assert_eq!(silent.len(), 4, "{lines}");
+    assert!(silent.iter().all(|line| line.contains("PUNCH sent=") && !line.contains("PUNCH sent=0 ")), "{lines}");
+
+    retry.stop();
+    host.stop();
+    ts.close();
 }
 
 #[test]

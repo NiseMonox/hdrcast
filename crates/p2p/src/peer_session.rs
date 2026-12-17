@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use hdrcast_core::endpoint;
 use hdrcast_core::group::keys::{self, InvalidIdError, ID_BYTES};
@@ -34,6 +34,25 @@ pub struct Outgoing {
     pub to: SocketAddr,
 }
 
+/// One session's handshake. Sent means accepted by the local socket, received means authenticated.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PunchStats {
+    pub sent: u32,
+    pub send_errors: u32,
+    pub received: u32,
+    pub acks_received: u32,
+}
+
+impl std::fmt::Display for PunchStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PUNCH sent={} received={}, PUNCH_ACK received={}", self.sent, self.received, self.acks_received)?;
+        if self.send_errors != 0 {
+            write!(f, ", PUNCH send errors={}", self.send_errors)?;
+        }
+        Ok(())
+    }
+}
+
 pub const PUNCH_INTERVAL_US: i64 = 100_000;
 pub const PUNCH_DEADLINE_US: i64 = 15_000_000;
 pub const KEEPALIVE_INTERVAL_US: i64 = 2_000_000;
@@ -50,6 +69,7 @@ pub struct PeerSession {
     role: PeerRole,
     start_us: i64,
     punch_key: [u8; 32],
+    punch: Arc<Mutex<PunchStats>>,
     inner: Mutex<Inner>,
 }
 
@@ -87,6 +107,7 @@ impl PeerSession {
             role,
             start_us: now_us,
             punch_key: keys.punch_key(sid),
+            punch: Arc::default(),
             inner: Mutex::new(Inner {
                 state: LinkState::Punching,
                 reason: String::new(),
@@ -129,6 +150,26 @@ impl PeerSession {
 
     pub fn reason(&self) -> String {
         lock(&self.inner).reason.clone()
+    }
+
+    pub fn punch_stats(&self) -> PunchStats {
+        *lock(&self.punch)
+    }
+
+    /// A late answer restarts the viewer's deadline under the same session id. Count both rounds,
+    /// including any send still in progress on the timer thread.
+    pub(crate) fn continue_punch_stats(&mut self, previous: &Self) {
+        debug_assert_eq!(self.sid, previous.sid);
+        self.punch = previous.punch.clone();
+    }
+
+    pub(crate) fn note_punch_sent(&self, sent: bool) {
+        let mut punch = lock(&self.punch);
+        if sent {
+            punch.sent += 1;
+        } else {
+            punch.send_errors += 1;
+        }
     }
 
     /// Where data goes: the viewer's choice, or (host) where the viewer's data last came from.
@@ -203,6 +244,9 @@ impl PeerSession {
 
         match kind {
             ControlType::Punch => {
+                if inner.state == LinkState::Punching {
+                    lock(&self.punch).received += 1;
+                }
                 output.push(Outgoing { data: self.build(ControlType::PunchAck, now_us, control_packet::ts_of(packet)), to: from });
                 inner.last_send_us = now_us;
                 if self.role == PeerRole::Host && inner.selected.is_none() {
@@ -210,6 +254,9 @@ impl PeerSession {
                 }
             }
             ControlType::PunchAck => {
+                if inner.state == LinkState::Punching {
+                    lock(&self.punch).acks_received += 1;
+                }
                 let echo = control_packet::echo_of(packet);
                 if echo > 0 && i64::try_from(echo).is_ok_and(|echo| echo <= now_us) {
                     inner.rtt_ms = (now_us - echo as i64) as f64 / 1000.0;
