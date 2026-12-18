@@ -47,6 +47,8 @@ pub struct MacInjector {
     /// Quartz does not turn two quick clicks into a double click by itself: the click count is ours to set.
     last_click: Option<(Button, Instant, CGPoint)>,
     click_count: i64,
+    /// Wheel movement that has not made a whole line yet, vertical and horizontal (see [`wheel_lines`]).
+    wheel_rest: [i32; 2],
 }
 
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
@@ -157,10 +159,19 @@ fn ansi_keycode(c: char) -> Option<(CGKeyCode, bool)> {
     SHIFTED.iter().find(|(s, _)| *s == c).and_then(|(_, base)| find(*base)).map(|code| (code, true))
 }
 
+/// One notch (120) is three lines, as a mouse wheel scrolls on macOS. A viewer's touchpad sends steps of a small
+/// fraction of a notch: they add up in `rest` (in 1/120 lines) until they make whole lines.
+fn wheel_lines(rest: &mut i32, delta: i16) -> i32 {
+    *rest += i32::from(delta) * 3;
+    let lines = *rest / 120;
+    *rest -= lines * 120;
+    lines
+}
+
 impl MacInjector {
     pub fn new(display: ScreenRect) -> Self {
         let position = CGPoint::new(display.x + display.width / 2.0, display.y + display.height / 2.0);
-        Self { display, position, mods: 0, left: false, right: false, other: false, last_click: None, click_count: 1 }
+        Self { display, position, mods: 0, left: false, right: false, other: false, last_click: None, click_count: 1, wheel_rest: [0, 0] }
     }
 
     fn post_mouse(&self, kind: CGEventType, button: CGMouseButton, click_count: Option<i64>, button_number: Option<i64>) {
@@ -238,9 +249,11 @@ impl super::Injector for MacInjector {
     }
 
     fn wheel(&mut self, axis: u8, delta: i16) {
+        let lines = wheel_lines(&mut self.wheel_rest[usize::from(axis != 0)], delta);
+        if lines == 0 {
+            return;
+        }
         let Some(src) = source() else { return };
-        // one notch (120) = three lines, as a mouse wheel does on macOS
-        let lines = (delta as i32 * 3) / 120;
         let (vertical, horizontal) = if axis == 0 { (lines, 0) } else { (0, lines) };
         let Ok(event) = CGEvent::new_scroll_event(src, ScrollEventUnit::LINE, 2, vertical, horizontal, 0) else { return };
         event.set_flags(flags(self.mods));
@@ -270,5 +283,23 @@ impl super::Injector for MacInjector {
 
     fn set_display(&mut self, display: ScreenRect) {
         self.display = display;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wheel_lines;
+
+    #[test]
+    fn small_wheel_steps_add_up_to_whole_lines() {
+        let mut rest = 0;
+        assert_eq!(wheel_lines(&mut rest, 120), 3, "a notch is three lines");
+        assert_eq!(wheel_lines(&mut rest, -240), -6);
+        // a touchpad's tenth of a notch: nothing for three steps, a line on the fourth, and the rest is kept
+        assert_eq!([12, 12, 12, 12].map(|d| wheel_lines(&mut rest, d)), [0, 0, 0, 1]);
+        assert_eq!(rest, 24);
+        // turning round first uses up what was left over: 24 - 4 * 36 is exactly one line back
+        assert_eq!([-12, -12, -12, -12].map(|d| wheel_lines(&mut rest, d)), [0, 0, 0, -1]);
+        assert_eq!(rest, 0);
     }
 }

@@ -486,7 +486,19 @@ mpv --vo=gpu-next --gpu-api=d3d11 --hwdec=d3d11va
 - `--macos-menu-shortcuts=no --native-fs=no`（0.3.9 起，只在 macOS 上）：mpv 菜单栏的快捷键（`Cmd+Q` 退出、`Cmd+W` 关闭、`Cmd+C` / `Cmd+V` /
   `Cmd+X` / `Cmd+Z` / `Cmd+A`、`Cmd+0/1/2` 改窗口大小、`Cmd+H`、`Cmd+M`、`Cmd+O`……）在任何绑定之前就被菜单拿走，远程控制时这些 `Command` 组合到不了
   主播（`Cmd+Q` 还会把播放器关掉）；关掉后它们和别的键一样走输入段（§9）。全屏不再开一个自己的 Space（原生全屏），而是在当前 Space 里铺满屏幕
-  （无边框，自动隐藏菜单栏和程序坞，窗口层级不变），悬浮窗才能留在画面上（§3.3）。
+  （无边框，窗口层级不变；菜单栏和程序坞见下一条），悬浮窗才能留在画面上（§3.3）。
+- `--script=<临时目录>/hdrcast-hide-menu-bar.so`（只在 macOS 上）：**全屏时没有菜单栏和程序坞**。mpv 自己的全屏只是自动隐藏它们
+  （mpv 0.41 的 `video/out/mac/window.swift` 写死了 `NSApp.presentationOptions = [.autoHideMenuBar, .autoHideDock]`，没有选项能改），
+  指针一碰到屏幕顶边菜单栏就滑下来、碰到底边程序坞就升上来，远程控制时正好盖住主播的标题栏和任务栏，点不到。这个 mpv C 插件
+  （`app/macos/mpv_hide_menu_bar.m`，几十行 Objective-C）在 mpv 的进程里把它换成隐藏（`[.hideMenuBar, .hideDock]`，SDL 游戏的全屏也是这样）：
+  mpv 在前台时完全没有菜单栏和程序坞，`Command+Tab` 照常切换，切到别的程序时系统给那个程序显示它们；退出全屏时 mpv 自己设回 `[]`。
+  mpv 进全屏时先设这两项、再把窗口放大到整块屏，插件就在窗口改了大小之后（主线程上 mpv 做完之后）看一眼，加载时也看一次。只换 mpv 的那一个值：
+  只藏菜单栏、不藏程序坞这类组合 AppKit 会抛异常，播放器就退出了。
+  `app/build.rs` 用 `cc`（Rust 链接用的同一个编译器）按 HdrCast 自己的架构编译它，`include_bytes!` 带在可执行文件里（应用包里不多放东西，开发版也有），
+  每次开播放器前写到临时目录（`app/src/mpv_plugin.rs`：没有或内容不同才写；写成新文件再改名，不原地改正在运行的 mpv 加载过的文件）。
+  应用自己写出的文件没有隔离标记，Gatekeeper 不会拦 mpv 加载它（下载来的应用包里的库可能会被拦）。mpv 要带 `cplugins`（Homebrew 的 0.41 带）；
+  加载失败时 mpv 写一行 `C plugin error`、照常播放，全屏回到自动隐藏。2026-12-18 在 macOS 27.2 + mpv 0.41 上测过：mpv 全屏、在前台时，
+  系统的 `currentSystemPresentationOptions` 不加插件是 5（自动隐藏菜单栏和程序坞），加了是 10（隐藏）。
 - `rcvbuf/ffs` **必须**按 码率 × 延迟 计算（否则 > 40 Mbps + 2 s 时 libsrt 会 "No room to store incoming packet" 断线）。码率由用户在 GUI 填（或默认按 100 Mbps × 延迟上限算，宁大勿小）。
 - mpv 只在打洞路径建好后启动；之后路径断了由 ViewerSession 在同一个本地端口上重新加入，mpv 每 3 s 自己重连。
 - HDR 直通只在 `--wid` 嵌入或独立窗口下都以「窗口化 HDR」工作，静态元数据只在全屏时下发 → 提供全屏按钮（`--fs`，不用 `--d3d11-exclusive-fs`）。
@@ -619,6 +631,7 @@ Moonlight 的做法是：一帧不完整就丢掉，之后的帧也全丢，直�
   - 拖动：系统拖窗口时窗口跟着指针走、不经过应用，所以按"左键是在悬浮窗上按下的、还按着"（`CGEventSource::button_state` + 按下时指针的位置）
     当作在拖，这期间不去摆它；松手后照落点算比例。在面板里点按钮也满足这个条件：松手时窗口没挪过就什么都不改（Windows 同样）。
   - 全屏：mpv 用 `--native-fs=no`（§3.1），全屏还在同一个 Space 里，悬浮窗跟过去；悬浮窗设了 `visible_on_all_workspaces`，mpv 窗口被挪到别的 Space 也找得到。
+    全屏的 mpv 在前台时没有菜单栏和程序坞（§3.1 的插件）；点按钮、面板时 HdrCast 到了前台，菜单栏是 HdrCast 的，收起后前台还给 mpv，菜单栏又藏起来。
 
 ## 4. 信令服务器（signal/）
 
@@ -1185,9 +1198,13 @@ answer: "hdrcast/v1/answer-device" gid  sid  t  ok(true|false)  reason  cands  �
 **观众端不碰操作系统**：画面本来就在 mpv 的窗口里，mpv 的 JSON IPC 能给出一切。
 
 - 指针：观察属性 `mouse-pos`（`x, y, hover`）和 `osd-dimensions`（窗口大小与画面四周的黑边），换算成"画面内的比例坐标"；在黑边上或窗口外时不发位置。
+  mpv 只在指针位于窗口上（或从窗口里拖出去）时才更新位置，所以**位置变了就算在窗口上**，不只看 `hover`：macOS 上的 mpv 0.41
+  在窗口打开、改变大小或进入全屏时如果指针正在窗口里，会把 `hover` 清掉，要等指针移出窗口再回来才恢复。mpv 重启后先报的 0,0 不算移动。
 - 按键 / 鼠标键 / 滚轮：应用先问 mpv 自己的客户端名（`client_name`，形如 `ipc_0`），再 `define-section` 一个输入段，把**每个键名 × 16 种修饰键组合**
   都绑定到 `script-binding <客户端名>/hdrcast-input`（mpv 对修饰键是精确匹配，所以要全列出来；约 2600 行）。之后每次按键 mpv 发来
   `client-message ["key-binding","hdrcast-input","d-|u-|r-|p-…","Ctrl+c",…]`，带按下 / 抬起 / 重复和键名。非 ASCII 字符由 `any_unicode` 兜住。
+  滚轮还看数组的第 6 项（比例）：鼠标滚轮一格是 1，触控板一步只有零点几格，发 `120 × 比例`（单位 1/120 格，`ViewerControl::key_binding_scaled`），
+  不然触控板会滚得飞快；没有这一项的 mpv 算一整格。
   这个段只在主播允许期间启用（拖拽不会拖动播放器窗口：`--window-dragging=no` 一直开着，§3.1）；`Ctrl+Alt+ENTER`（本地切全屏）和 `Ctrl+Alt+O`
   （悬浮窗，§3.3）留给播放器自己，`Esc` 和其余的键都给主播。窗口的关闭按钮不是键，控制时也是停止观看。
 - mpv 报的字符已经带了 Shift（`A`、`!`），修饰键只作为别的键的前缀出现（`Ctrl+c`），单独按 Shift / Ctrl 不会上报。
@@ -1416,7 +1433,8 @@ ack    1 | 3 | serial u32 | 这之前的块都到了 u32 | 之后 64 块的位�
   虚拟屏和排列都留着等重连，这时也算在用。
 - **同一个观众同一块屏**：GUID 是 sha256("HdrCast virtual display\0" + 观众的身份) 的前 16 字节（身份是设备密钥，没有就是 peer id），序列号是 "H" + 12 个十六进制数；
   Windows 按它记住那块屏的设置（比如 HDR 下 SDR 内容的亮度）。
-- **观众的屏幕**：mpv 说播放器在哪块屏上（`display-names`：Windows 是 GDI 名，Mac 是产品名）和缩放（`display-hidpi-scale`）；大小、刷新率、HDR 取观众自己的显示器列表里那一块
+- **观众的屏幕**：mpv 说播放器在哪块屏上（`display-names`：Windows 是 GDI 名；Mac 上 mpv 0.41 给"英文名 (序列号)"，如 `Built-in Retina Display (4251086178)`，
+  和我们列表里的名字（`NSScreen.localizedName`，可能是另一种语言，同款显示器还带 macOS 加的 (1)、(2)）不一定对得上，所以按 `CGDisplaySerialNumber` 找，没有序列号再按去掉括号的名字）和缩放（`display-hidpi-scale`）；大小、刷新率、HDR 取观众自己的显示器列表里那一块
   （Windows：DXGI 的像素；Mac：Quartz 当前模式的像素大小、NSScreen 的 EDR 余量 > 1 算 HDR），找不到就用 mpv 的 `display-width/height/fps`。
   再整理成主播会做的样子：偶数、640～8192、23～500 Hz（不知道就 60）、缩放取最近的 Windows 档位（100、125、…、500）。屏幕 1 s 不变才量，
   日志 `[control] the player is on a screen of 3024x1964 at 120 Hz, scaled 200 %, HDR`。
@@ -1467,14 +1485,15 @@ ack    1 | 3 | serial u32 | 这之前的块都到了 u32 | 之后 64 块的位�
 | NVENC / AMF / QSV / x265 | `hevc_videotoolbox`（HDR：`-profile:v main10`、`p010le`；`-realtime 1 -allow_sw 0`）或 x265 |
 | mpv `--gpu-api=d3d11 --hwdec=d3d11va` | `--vo=gpu-next --hwdec=videotoolbox`（其余选项相同；HDR 直通是否还需要别的选项要在 XDR 屏上看） |
 | mpv IPC 命名管道 | 临时目录下的 Unix 套接字 |
-| 工具在 `tools\` | Homebrew：`/opt/homebrew/bin`、`/usr/local/bin`（`brew install ffmpeg mpv`），或应用包里的 `Resources/tools` |
+| 工具在 `tools\` | Homebrew：`/opt/homebrew/bin`、`/usr/local/bin`（`brew install ffmpeg-full mpv`；ffmpeg / ffprobe 先找 keg-only 的 `/opt/homebrew/opt/ffmpeg-full/bin`，在 PATH 之前，因为普通的 `ffmpeg` 不带 libsrt；Homebrew 的 mpv 也不带，靠默认的播放方式"自动"经过 ffmpeg），或应用包里的 `Resources/tools` |
 | `%APPDATA%\HdrCast` | `~/Library/Application Support/HdrCast` |
 | Windows 防火墙规则 + **放行…** | 没有对应物（界面不显示这一栏）；UPnP 照做 |
 | 稳定 IPv6 地址：`GetAdaptersAddresses` 的 SuffixOrigin / DAD 状态 | `getifaddrs` + `SIOCGIFAFLAG_IN6`（跳过 temporary / deprecated） |
-| `SendInput` | Quartz 事件（`CGEventPost`），需要"辅助功能"授权；字符键按 US 键位表给键码，表里没有的当 Unicode 文本；双击靠自己数点击次数 |
+| `SendInput` | Quartz 事件（`CGEventPost`），需要"辅助功能"授权；字符键按 US 键位表给键码，表里没有的当 Unicode 文本；双击靠自己数点击次数；滚轮一格 = 3 行，不足一行的量累积起来（观众用触控板时一步只有零点几格） |
 | 观众的 `Ctrl`、Win 键 | Mac 观众：`Command` 当 `Ctrl`、`Control` 当 Win 键（主播不是 Mac 时，0.3.9 起，§9）；mpv 的菜单快捷键关掉（`--macos-menu-shortcuts=no`）。单独的修饰键：播放器有键盘时读 `CGEventSourceFlagsState(HIDSystemState)`（0.3.12 起，§9）；Windows 观众读 `GetAsyncKeyState`，只用来发单独点一下的 `Shift`（0.3.13 起）；Mac 观众用同一个读数里的 Caps Lock 位转发 `Caps Lock`（0.3.14 起） |
 | 剪贴板：`GetClipboardSequenceNumber` + arboard | `NSPasteboard.changeCount` + 类型列表，PNG 原样读；读内容可能被系统问用户（macOS 15.4 起的预览功能，§9.3） |
 | 悬浮窗：`EnumWindows` 找 mpv 的窗口，切到别的程序就藏起来 | `CGWindowListCopyWindowInfo` 找 mpv 的窗口，别的程序的窗口压到悬浮窗时藏起来；mpv 用 `--native-fs=no` 在同一个 Space 里全屏（0.3.9 起，§3.3） |
+| 全屏的 mpv 盖住任务栏 | mpv 的全屏只自动隐藏菜单栏和程序坞（指针碰到屏幕顶边 / 底边就出来）；HdrCast 让 mpv 加载一个小插件，改成隐藏（§3.1） |
 | 剪贴板里有邀请时自动提示 | 不做（macOS 会向用户报告每一次读剪贴板）；用 **我有邀请码** / **粘贴邀请码** |
 | Mica | 侧边栏毛玻璃（`NSVisualEffectView`），系统的红黄绿按钮 |
 | 通知区域图标：左键打开窗口，右键菜单 | 菜单栏图标，单击出菜单（打开 / 退出）；窗口藏起来时点程序坞图标（`RunEvent::Reopen`）也打开窗口；程序坞图标一直在 |

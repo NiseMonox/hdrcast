@@ -69,6 +69,7 @@ struct Inner {
     name_request: Option<i64>,
     section_on: bool,
     osd: Osd,
+    /// The pointer as mpv last reported it, and whether it is over the window (see the `mouse-pos` handling).
     mouse: (f64, f64, bool),
     /// The player's window has the keyboard (mpv's `focused`; None until it says, or where it cannot say).
     focused: Option<bool>,
@@ -337,6 +338,8 @@ impl ViewerControlLink {
         let mut inner = self.inner.lock().unwrap();
         inner.client_name = None;
         inner.section_on = false;
+        // the new mpv starts again from 0,0: that is not a move
+        inner.mouse = (0.0, 0.0, false);
         inner.focused = None;
         inner.name_request = Some(ipc.command(&[json!("client_name")]));
         inner.ipc = Some(ipc);
@@ -353,14 +356,16 @@ impl ViewerControlLink {
             }
             MpvIpcMessageKind::Event => match msg.event.as_deref() {
                 Some("client-message") => {
-                    // ["key-binding", <binding name>, <state: "d-", "u-", "r-", "p-", …>, <key name>, …]
+                    // ["key-binding", <binding name>, <state: "d-", "u-", "r-", "p-", …>, <key name>, <text>, <scale>, …]
                     let args: Vec<&str> =
                         msg.raw.get("args").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
                     if args.len() >= 4 && args[0] == "key-binding" && args[1] == keys::BINDING {
+                        // the scale is how far a touchpad scrolled, in wheel notches (1 for keys, buttons and older mpv)
+                        let scale = args.get(5).and_then(|s| s.parse::<f64>().ok()).filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0);
                         let focused = inner.focused == Some(true);
                         let mut unread = false;
                         if let Some(control) = inner.control.as_mut() {
-                            control.key_binding(args[2], args[3]);
+                            control.key_binding_scaled(args[2], args[3], scale);
                             // a Mac's key that went down with Command, Option or Control, none of which the system
                             // has shown held so far: it does not say (the reading is in `poll`)
                             let modifier = keys::parse_mpv_key(args[3])
@@ -402,8 +407,14 @@ impl ViewerControlLink {
                             return;
                         }
                         Some(observed::MOUSE_POS) => {
+                            let (x, y) = (number(&msg.data, "x"), number(&msg.data, "y"));
                             let hover = msg.data.get("hover").and_then(Value::as_bool).unwrap_or(false);
-                            inner.mouse = (number(&msg.data, "x"), number(&msg.data, "y"), hover);
+                            // mpv learns positions only from a pointer over its window (or dragging out of it), so a
+                            // new one means the pointer is there whatever `hover` says. On macOS mpv 0.41 clears
+                            // `hover` when its window opens, changes size or goes full screen under the pointer, and
+                            // sets it again only once the pointer has left the window and come back.
+                            let moved = (x, y) != (inner.mouse.0, inner.mouse.1);
+                            inner.mouse = (x, y, hover || moved);
                         }
                         Some(observed::OSD_DIMENSIONS) => {
                             inner.osd = Osd {
@@ -418,12 +429,12 @@ impl ViewerControlLink {
                         _ => return,
                     }
                     // The picture sits inside the window with black bars where the shapes differ.
-                    let (x, y, hover) = inner.mouse;
+                    let (x, y, over) = inner.mouse;
                     let osd = inner.osd;
                     let (pw, ph) = (osd.w - osd.left - osd.right, osd.h - osd.top - osd.bottom);
                     if pw >= 1.0 && ph >= 1.0 {
                         let (fx, fy) = ((x - osd.left) / pw, (y - osd.top) / ph);
-                        let inside = hover && (0.0..=1.0).contains(&fx) && (0.0..=1.0).contains(&fy);
+                        let inside = over && (0.0..=1.0).contains(&fx) && (0.0..=1.0).contains(&fy);
                         if let Some(control) = inner.control.as_mut() {
                             control.pointer(fx, fy, inside);
                         }
@@ -720,9 +731,7 @@ fn mac_modifier_bits(flags: u64) -> u8 {
 /// has it; made what the host will make (an even size within what the driver takes), so that the host's display can
 /// be seen to be the one asked for.
 fn screen_spec(screen: &Screen, outputs: &[OutputInfo]) -> Option<VirtualSpec> {
-    let listed = screen.names.first().and_then(|name| {
-        outputs.iter().find(|o| o.device_name.eq_ignore_ascii_case(name) || (!o.friendly_name.is_empty() && o.friendly_name == *name))
-    });
+    let listed = listed_output(screen, outputs, &display_serial);
     let (width, height, hz, hdr) = match listed {
         Some(o) => (f64::from(o.width), f64::from(o.height), o.refresh_rate, o.hdr),
         None => (screen.width, screen.height, screen.fps, false),
@@ -749,6 +758,50 @@ fn screen_spec(screen: &Screen, outputs: &[OutputInfo]) -> Option<VirtualSpec> {
     })
 }
 
+/// The output in this computer's list that is the screen the player names (`display-names`). A PC's mpv gives the GDI
+/// name (`\\.\DISPLAY2`). A Mac's mpv 0.41 gives "<name> (<serial number>)", the number being `CGDisplaySerialNumber`
+/// and the name `NSScreen.localizedName` without the "(1)", "(2)" macOS adds to identical displays, in mpv's language
+/// (English: "Built-in Retina Display (4251086178)" where our list may say "内蔵Retinaディスプレイ"). So on a Mac the
+/// serial number decides when exactly one display has it, else the name without the numbers when exactly one has it.
+fn listed_output<'a>(screen: &Screen, outputs: &'a [OutputInfo], serial_of: &dyn Fn(&OutputInfo) -> Option<u32>) -> Option<&'a OutputInfo> {
+    let name = screen.names.first()?;
+    let as_named = outputs.iter().find(|o| o.device_name.eq_ignore_ascii_case(name) || (!o.friendly_name.is_empty() && o.friendly_name == *name));
+    if as_named.is_some() {
+        return as_named;
+    }
+    let (base, number) = numbered(name)?;
+    // 0: the display has no serial number (some external ones)
+    let serial = number.parse::<u32>().ok().filter(|&serial| serial != 0);
+    if let Some(found) = serial.and_then(|serial| only(outputs.iter().filter(|o| serial_of(o) == Some(serial)))) {
+        return Some(found);
+    }
+    only(outputs.iter().filter(|o| !o.friendly_name.is_empty() && numbered(&o.friendly_name).map_or(o.friendly_name.as_str(), |(b, _)| b) == base))
+}
+
+/// "DELL U2720Q (2)" → ("DELL U2720Q", "2"); None for a name that does not end in a number in brackets.
+fn numbered(name: &str) -> Option<(&str, &str)> {
+    let (base, number) = name.strip_suffix(')')?.rsplit_once(" (")?;
+    (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some((base, number))
+}
+
+/// The one item there is; None for none or several.
+fn only<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
+    let first = items.next()?;
+    items.next().is_none().then_some(first)
+}
+
+/// A Mac display's serial number (`CGDisplaySerialNumber`, 0 when it has none), by the display id our list gives as
+/// its device name.
+#[cfg(target_os = "macos")]
+fn display_serial(output: &OutputInfo) -> Option<u32> {
+    output.device_name.parse().ok().map(|id| objc2_core_graphics::CGDisplaySerialNumber(id))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn display_serial(_output: &OutputInfo) -> Option<u32> {
+    None
+}
+
 /// "3024x1964 at 120 Hz, scaled 200 %, HDR"
 fn describe(spec: &VirtualSpec) -> String {
     VirtualMode {
@@ -763,7 +816,149 @@ fn describe(spec: &VirtualSpec) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+
+    use hdrcast_control::{Button, Grant, HostControl, Injector, Key};
+
     use super::*;
+    use crate::mpv_ipc::Handlers;
+
+    const KEY: [u8; 32] = [7; 32];
+
+    /// What reaches the host's operating system.
+    #[derive(Clone, Default)]
+    struct Recorder(Arc<Mutex<Vec<String>>>);
+
+    impl Recorder {
+        fn take(&self) -> Vec<String> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    impl Injector for Recorder {
+        fn pointer(&mut self, x: u16, y: u16) {
+            self.0.lock().unwrap().push(format!("move {x},{y}"));
+        }
+        fn button(&mut self, button: Button, down: bool) {
+            self.0.lock().unwrap().push(format!("{button:?} {}", if down { "down" } else { "up" }));
+        }
+        fn wheel(&mut self, axis: u8, delta: i16) {
+            self.0.lock().unwrap().push(format!("wheel {axis} {delta}"));
+        }
+        fn modifier(&mut self, _bit: u8, _down: bool) {}
+        fn key(&mut self, _key: Key, _down: bool) {}
+    }
+
+    /// A viewer link whose datagrams go to a host that lets this viewer control it.
+    struct Pair {
+        link: Arc<ViewerControlLink>,
+        to_host: mpsc::Receiver<Vec<u8>>,
+        host: HostControl,
+        rec: Recorder,
+        started: Instant,
+    }
+
+    impl Pair {
+        fn new() -> Self {
+            let (tx, to_host) = mpsc::channel();
+            let tx = Mutex::new(tx);
+            let link =
+                ViewerControlLink::start(Arc::new(move |d: &[u8]| tx.lock().unwrap().send(d.to_vec()).is_ok()), Arc::new(|_: &str| {}), None, false);
+            let rec = Recorder::default();
+            let host = HostControl::new(&KEY, Grant::Allow, Box::new(rec.clone()));
+            let mut pair = Self { link, to_host, host, rec, started: Instant::now() };
+            pair.link.session("sid", Some(KEY));
+            assert!(pair.carry_until(|p| p.link.state() == "granted"), "control was not taken: {}", pair.link.state());
+            pair
+        }
+
+        fn mpv(&self, line: &str) {
+            self.link.on_ipc_message(&MpvIpcMessage::try_parse_line(line).unwrap());
+        }
+
+        fn mouse(&self, x: i32, y: i32, hover: bool) {
+            self.mpv(&format!(r#"{{"event":"property-change","id":13,"name":"mouse-pos","data":{{"x":{x},"y":{y},"hover":{hover}}}}}"#));
+        }
+
+        /// Carries datagrams both ways until `done` holds (true) or two seconds have passed (false).
+        fn carry_until(&mut self, done: impl Fn(&Self) -> bool) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                while let Ok(d) = self.to_host.try_recv() {
+                    if let Some(reply) = self.host.on_datagram(&d, self.started.elapsed().as_micros() as i64) {
+                        self.link.on_datagram(&reply);
+                    }
+                }
+                if done(self) {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            false
+        }
+
+        /// What the host does with what the viewer sends over the next 100 ms (a dozen sends' worth).
+        fn injected(&mut self) -> Vec<String> {
+            let until = Instant::now() + Duration::from_millis(100);
+            self.carry_until(|_| Instant::now() >= until);
+            self.rec.take()
+        }
+    }
+
+    #[test]
+    fn the_pointer_follows_even_when_mpv_has_lost_track_of_hover() {
+        let mut p = Pair::new();
+        // a 1920x1200 window with the 16:9 picture between bars of 60 at the top and the bottom
+        p.mpv(r#"{"event":"property-change","id":14,"name":"osd-dimensions","data":{"w":1920,"h":1200,"par":1.0,"aspect":1.6,"mt":60,"mb":60,"ml":0,"mr":0}}"#);
+        p.mouse(960, 600, true);
+        assert_eq!(p.injected(), ["move 32768,32768"]);
+
+        // macOS mpv 0.41 after its window has changed size or gone full screen under the pointer: hover is false
+        // at the same spot, and stays false while the pointer moves on
+        p.mouse(960, 600, false);
+        assert!(p.injected().is_empty());
+        p.mouse(480, 330, false);
+        assert_eq!(p.injected(), ["move 16384,16384"]);
+        p.mouse(1440, 870, false);
+        assert_eq!(p.injected(), ["move 49151,49151"]);
+
+        // over the black bar: nothing to aim at
+        p.mouse(1440, 30, false);
+        assert!(p.injected().is_empty());
+
+        // really leaving (no new position): the host's pointer stays, also when the window then changes shape
+        p.mouse(1440, 870, false);
+        p.mouse(1440, 870, false);
+        p.mpv(r#"{"event":"property-change","id":14,"name":"osd-dimensions","data":{"w":1920,"h":1080,"par":1.0,"aspect":1.777778,"mt":0,"mb":0,"ml":0,"mr":0}}"#);
+        assert!(p.injected().is_empty());
+
+        // a restarted mpv reports 0,0 before anything has moved: not a move to the corner
+        let ipc = MpvIpcClient::start(
+            "/nonexistent/hdrcast-test.sock",
+            Handlers { log: Box::new(|_| {}), message: Box::new(|_| {}), connected: Box::new(|| {}) },
+            || false,
+        );
+        p.link.ipc_ready(ipc);
+        p.mouse(0, 0, false);
+        assert!(p.injected().is_empty());
+        p.mouse(960, 540, false);
+        assert_eq!(p.injected(), ["move 32768,32768"]);
+        p.link.stop();
+    }
+
+    #[test]
+    fn touchpad_steps_reach_the_host_as_fractions_of_a_notch() {
+        let mut p = Pair::new();
+        // as mpv 0.41 sends them: [key-binding, name, state, key, text, scale, arg]
+        p.mpv(r#"{"event":"client-message","args":["key-binding","hdrcast-input","p--","WHEEL_DOWN","","0.250000",""]}"#);
+        p.mpv(r#"{"event":"client-message","args":["key-binding","hdrcast-input","p--","WHEEL_UP","","1.000000",""]}"#);
+        // an mpv without the scale argument: a whole notch
+        p.mpv(r#"{"event":"client-message","args":["key-binding","hdrcast-input","p-","WHEEL_UP",""]}"#);
+        p.mpv(r#"{"event":"client-message","args":["key-binding","hdrcast-input","dm-","MBTN_LEFT","","1.000000",""]}"#);
+        p.mpv(r#"{"event":"client-message","args":["key-binding","hdrcast-input","um-","MBTN_LEFT","","1.000000",""]}"#);
+        assert_eq!(p.injected(), ["wheel 0 -30", "wheel 0 120", "wheel 0 120", "Left down", "Left up"]);
+        p.link.stop();
+    }
 
     #[test]
     fn a_macs_modifier_flags_become_the_controls_bits() {
@@ -833,5 +1028,39 @@ mod tests {
         // nothing said yet
         assert_eq!(screen_spec(&Screen::default(), &outputs), None);
         assert_eq!(describe(&screen_spec(&pc, &outputs).unwrap()), "3840x2160 at 239.99 Hz, scaled 150 %, HDR");
+    }
+
+    #[test]
+    fn a_macs_screen_is_found_by_the_serial_number_mpv_puts_after_its_name() {
+        // our list as a Mac in Japanese has it (device names are display ids, two identical displays numbered by
+        // macOS), and mpv 0.41's names for them: English, with CGDisplaySerialNumber in brackets
+        let outputs = [
+            output("1", "内蔵Retinaディスプレイ", 3024, 1964, 120.0, true),
+            output("2", "DELL U2720Q (1)", 3840, 2160, 60.0, false),
+            output("3", "DELL U2720Q (2)", 3840, 2160, 60.0, true),
+        ];
+        let serials = |o: &OutputInfo| match o.device_name.as_str() {
+            "1" => Some(4_251_086_178),
+            "2" => Some(11),
+            "3" => Some(12),
+            _ => None,
+        };
+        let screen = |name: &str| Screen { width: 3024.0, height: 1964.0, fps: 120.0, scale: 2.0, names: vec![name.to_string()] };
+        let found = |name: &str, outputs: &[OutputInfo]| {
+            listed_output(&screen(name), outputs, &serials).map(|o| o.device_name.clone())
+        };
+        assert_eq!(found("Built-in Retina Display (4251086178)", &outputs).as_deref(), Some("1"));
+        assert_eq!(found("DELL U2720Q (12)", &outputs).as_deref(), Some("3"));
+        // no serial number (0), or one not listed: by the name without the numbers, if only one display has it
+        assert_eq!(found("DELL U2720Q (0)", &outputs), None, "two displays have that name");
+        assert_eq!(found("Built-in Retina Display (77)", &outputs), None, "our list has it in another language");
+        let one_dell = [outputs[0].clone(), output("5", "DELL U2720Q", 3840, 2160, 60.0, true)];
+        assert_eq!(found("DELL U2720Q (0)", &one_dell).as_deref(), Some("5"));
+        // as listed (a PC's GDI name, an older mpv's plain name), or not at all
+        assert_eq!(found("内蔵Retinaディスプレイ", &outputs).as_deref(), Some("1"));
+        assert_eq!(found("Sidecar Display", &outputs), None);
+        assert_eq!(numbered("DELL U2720Q (2)"), Some(("DELL U2720Q", "2")));
+        assert_eq!(numbered("Display (A)"), None);
+        assert_eq!(numbered("Display ()"), None);
     }
 }
