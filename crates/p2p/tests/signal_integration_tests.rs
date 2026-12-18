@@ -26,7 +26,7 @@ use hdrcast_core::{GroupConfig, Invite, LiveRecord, SignedEnvelope};
 use hdrcast_p2p::echo_protocol;
 use hdrcast_p2p::upnp::PortMappingState;
 use hdrcast_p2p::{
-    CancelToken, JoinTicket, LinkAddresses, P2pHost, P2pHostOptions, SideUse, SignalingClient, SignalingError, SwitchableStream, ViewerLink,
+    CancelToken, Departure, JoinTicket, LinkAddresses, P2pHost, P2pHostOptions, SideUse, SignalingClient, SignalingError, SwitchableStream, ViewerLink,
     ViewerSession, ViewerSessionOptions,
     ViewerSessionState, ViewerState,
 };
@@ -725,6 +725,9 @@ fn after_two_silent_rejoins_the_idle_host_changes_port_and_the_viewer_recovers()
     first.stop();
     assert!(wait_for(|| host.viewers().is_empty(), 3000), "{}", dump(&log));
     assert_eq!(host.ipv4_port(), Some(old));
+    let left = host.take_departures();
+    assert!(left.len() == 1 && !left[0].for_good, "a plain stop may be a viewer joining again (a new delay): {left:?}");
+    assert!(host.take_departures().is_empty(), "handed over once");
 
     path.blocked.store(true, Ordering::SeqCst);
     let retry = watch();
@@ -741,12 +744,30 @@ fn after_two_silent_rejoins_the_idle_host_changes_port_and_the_viewer_recovers()
     assert!(retry.path_description().contains(&new), "{}", dump(&log));
     let lines = dump(&log);
     assert_eq!(lines.matches(failure).count(), 2, "{lines}");
+    let failed = host.take_departures();
+    assert!(failed.len() == 2 && failed.iter().all(|d| !d.for_good), "paths that never came up: {failed:?}");
     // Both sides sent punches in each attempt. The filter lets no authenticated punch or reply through.
     let silent = lines.lines().filter(|line| line.contains(" received=0, PUNCH_ACK received=0")).collect::<Vec<_>>();
     assert_eq!(silent.len(), 4, "{lines}");
     assert!(silent.iter().all(|line| line.contains("PUNCH sent=") && !line.contains("PUNCH sent=0 ")), "{lines}");
 
+    // this host's user disconnects it: gone for good
+    let sid = host.viewers()[0].sid.clone();
+    host.kick(&sid, "the host disconnected you");
+    assert!(wait_for(|| host.viewers().is_empty(), 3000), "{}", dump(&log));
+    assert_eq!(host.take_departures(), vec![Departure { sid, for_good: true }]);
     retry.stop();
+
+    // a viewer that stops watching says it is not coming back (0.3.17 on)
+    let last = watch();
+    assert!(wait_for(|| last.state() == ViewerSessionState::Connected, 15_000), "{}", dump(&log));
+    let sid = host.viewers()[0].sid.clone();
+    last.leave();
+    assert!(wait_for(|| host.viewers().is_empty(), 3000), "{}", dump(&log));
+    assert_eq!(host.take_departures(), vec![Departure { sid, for_good: true }]);
+    assert!(dump(&log).contains("[p2p] viewer left (the other side ended the session for good)"), "{}", dump(&log));
+    assert_eq!(last.state(), ViewerSessionState::Stopped);
+
     host.stop();
     ts.close();
 }
@@ -1355,6 +1376,26 @@ fn a_host_lets_signed_viewers_in_when_it_decides_and_they_share_a_private_contro
     thread::sleep(Duration::from_secs(4));
     assert!(tickets.try_recv().is_err(), "a refused viewer does not ask again (and the forged join never asked)");
     assert_eq!(old.state(), ViewerSessionState::Refused);
+
+    // 4. a viewer the host's user disconnected a moment ago: told when it may ask again (0.3.17 on), and it stops
+    let kicked = ViewerSession::new(
+        ViewerSessionOptions {
+            group: GroupConfig::default().normalize().adopt(&invite, "kicked"),
+            host_id: host_group.peer_id.clone(),
+            addresses: Some(loopback_firewalled()),
+            echo_port: server.echo_port,
+            map_router_port: false, // never the real router
+            ..ViewerSessionOptions::default()
+        },
+        logger(&log),
+    );
+    kicked.start().unwrap();
+    let ticket = tickets.recv_timeout(Duration::from_secs(15)).expect("the hook was asked");
+    assert_eq!(ticket.name, "kicked");
+    assert!(host.refuse_for(&ticket.sid, JoinAnswer::REASON_DENIED, 42));
+    assert!(wait_for(|| kicked.state() == ViewerSessionState::Refused, 10_000), "{}\n{}", kicked.status(), dump(&log));
+    assert_eq!(kicked.status(), "desktop disconnected you a moment ago: you can connect again in 42 s");
+    kicked.stop();
 
     viewer.stop();
     old.stop();

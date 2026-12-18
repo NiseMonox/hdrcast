@@ -57,6 +57,11 @@ pub const PUNCH_INTERVAL_US: i64 = 100_000;
 pub const PUNCH_DEADLINE_US: i64 = 15_000_000;
 pub const KEEPALIVE_INTERVAL_US: i64 = 2_000_000;
 pub const SILENCE_TIMEOUT_US: i64 = 15_000_000;
+/// Why a connected session ended when nothing came from the other side for [`SILENCE_TIMEOUT_US`]: the path
+/// broke, nobody ended the session on purpose.
+pub const WENT_SILENT: &str = "the other side went silent";
+/// Why a session ended when the other side's BYE said it is not coming back ([`control_packet::BYE_FOR_GOOD`]).
+pub const ENDED_FOR_GOOD: &str = "the other side ended the session for good";
 /// After an IPv4 path answers, wait this long for IPv6 to answer too (IPv6 wins).
 pub const IPV6_GRACE_US: i64 = 200_000;
 /// Advertised plus learned addresses punched at most (learned ones need an authentic packet).
@@ -229,7 +234,8 @@ impl PeerSession {
             return output;
         }
         if kind == ControlType::Bye {
-            inner.close("the other side ended the session");
+            let for_good = control_packet::echo_of(packet) == control_packet::BYE_FOR_GOOD;
+            inner.close(if for_good { ENDED_FOR_GOOD } else { "the other side ended the session" });
             return output;
         }
 
@@ -341,7 +347,7 @@ impl PeerSession {
 
         // Connected
         if now_us - inner.last_recv_us > SILENCE_TIMEOUT_US {
-            inner.close("the other side went silent");
+            inner.close(WENT_SILENT);
             return output;
         }
         if let Some(selected) = inner.selected {
@@ -355,6 +361,16 @@ impl PeerSession {
 
     /// Ends the session; returns the BYE datagrams (sent three times, fire and forget).
     pub fn close_with_bye(&self, reason: &str, now_us: i64) -> Vec<Outgoing> {
+        self.bye(reason, now_us, 0)
+    }
+
+    /// [`PeerSession::close_with_bye`], the BYE saying this side is not coming back
+    /// ([`control_packet::BYE_FOR_GOOD`]; the other side closes with [`ENDED_FOR_GOOD`] from 0.3.17 on).
+    pub fn close_for_good(&self, reason: &str, now_us: i64) -> Vec<Outgoing> {
+        self.bye(reason, now_us, control_packet::BYE_FOR_GOOD)
+    }
+
+    fn bye(&self, reason: &str, now_us: i64, echo: u64) -> Vec<Outgoing> {
         let mut output = Vec::new();
         let mut inner = lock(&self.inner);
         if inner.is_over() {
@@ -366,7 +382,7 @@ impl PeerSession {
                 targets.push(*address);
             }
         }
-        let bye = self.build(ControlType::Bye, now_us, 0);
+        let bye = self.build(ControlType::Bye, now_us, echo);
         for _ in 0..3 {
             output.extend(targets.iter().map(|&to| Outgoing { data: bye, to }));
         }

@@ -16,7 +16,9 @@ use serde_json::{json, Value};
 
 use crate::control_host::HostDisplay;
 
-/// How long a virtual display stays once its viewer no longer controls this computer.
+/// How long a virtual display stays once its viewer no longer controls this computer: their path may have broken,
+/// they may take control back, or they join again (with a new delay, say). A viewer who stops watching (0.3.17
+/// viewers say so in their BYE), or is disconnected, takes it with them at once.
 pub const KEEP_UNUSED: Duration = Duration::from_secs(15);
 /// The driver is looked at again this often (it may be installed or updated meanwhile).
 const DRIVER_CHECK: Duration = Duration::from_secs(10);
@@ -89,10 +91,39 @@ pub struct Made {
     /// The viewer's identity ("d:<device key>", or "p:<peer id>" for a viewer without a device key).
     owner: String,
     owner_name: String,
-    /// Since when nobody with that identity controls this computer.
+    /// When it is to go.
+    leaving: Leaving,
+}
+
+/// When a virtual display nobody uses goes (§9.4).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Leaving {
+    /// Since when nobody with its owner's identity controls this computer.
     unused_since: Option<Instant>,
+    /// Its owner ended their session or was disconnected: it goes at the next look, without waiting.
+    owner_gone: bool,
     /// Its removal is on its way.
-    leaving: bool,
+    due: bool,
+}
+
+impl Leaving {
+    /// True, once, when its removal should begin. `in_use`: its owner controls this computer now; `allowed`: the
+    /// Share page's switch (off: it goes at once).
+    fn due_now(&mut self, allowed: bool, in_use: bool, now: Instant) -> bool {
+        if self.due {
+            return false;
+        }
+        if allowed && in_use {
+            *self = Leaving::default();
+            return false;
+        }
+        let since = *self.unused_since.get_or_insert(now);
+        if allowed && !self.owner_gone && now.saturating_duration_since(since) < KEEP_UNUSED {
+            return false;
+        }
+        self.due = true;
+        true
+    }
 }
 
 impl Made {
@@ -229,8 +260,7 @@ impl VirtualDisplays {
         let made = match existing {
             Some(mut made) if made.owner == owner => {
                 made.owner_name = owner_name.to_string();
-                made.unused_since = None;
-                made.leaving = false;
+                made.leaving = Leaving::default();
                 if made.display.mode() == mode {
                     self.state.lock().unwrap().made = Some(made);
                     return Ok(Outcome::Kept);
@@ -251,7 +281,7 @@ impl VirtualDisplays {
                 remember(&id);
                 log(&format!("[virtual] making a virtual display for {owner_name}: {}", mode.describe()));
                 match VirtualDisplay::create(id, mode, adapter, log) {
-                    Ok(display) => Made { display, owner: owner.to_string(), owner_name: owner_name.to_string(), unused_since: None, leaving: false },
+                    Ok(display) => Made { display, owner: owner.to_string(), owner_name: owner_name.to_string(), leaving: Leaving::default() },
                     Err(e) => {
                         forget();
                         return Err(e);
@@ -270,28 +300,26 @@ impl VirtualDisplays {
 
     /// With every status tick: `in_control` are the identities of the viewers who control this computer now. True,
     /// once, when the display has been unused for [`KEEP_UNUSED`] (at once when virtual displays were switched off,
-    /// `allowed` false): its removal should begin.
+    /// `allowed` false, or its owner left: [`VirtualDisplays::owner_left`]): its removal should begin.
     pub fn due_for_removal(&self, allowed: bool, in_control: &[String]) -> bool {
         let mut state = self.state.lock().unwrap();
         let Some(made) = state.made.as_mut() else { return false };
-        if made.leaving {
-            return false;
+        let in_use = in_control.contains(&made.owner);
+        made.leaving.due_now(allowed, in_use, Instant::now())
+    }
+
+    /// Its owner stopped watching for good or was disconnected (their path did not just break, and they do not
+    /// join again): it goes at the next [`VirtualDisplays::due_for_removal`] rather than [`KEEP_UNUSED`] later,
+    /// unless they control this computer again by then.
+    pub fn owner_left(&self, owner: &str) {
+        if let Some(made) = self.state.lock().unwrap().made.as_mut().filter(|m| m.owner == owner) {
+            made.leaving.owner_gone = true;
         }
-        if allowed && in_control.contains(&made.owner) {
-            made.unused_since = None;
-            return false;
-        }
-        let since = *made.unused_since.get_or_insert_with(Instant::now);
-        if allowed && since.elapsed() < KEEP_UNUSED {
-            return false;
-        }
-        made.leaving = true;
-        true
     }
 
     /// Its removal was found due ([`VirtualDisplays::due_for_removal`]) and its viewer has not had it back since.
     pub fn still_leaving(&self) -> bool {
-        self.state.lock().unwrap().made.as_ref().is_some_and(|m| m.leaving)
+        self.state.lock().unwrap().made.as_ref().is_some_and(|m| m.leaving.due)
     }
 
     /// For the Share page: the driver, the display there is, and another program's in the way.
@@ -374,6 +402,41 @@ mod tests {
         }
         assert!(displays.listed().is_none() && displays.current().is_none());
         assert!(!displays.due_for_removal(true, &[]), "none to remove");
+        displays.owner_left("d:AAAA");
+        assert!(!displays.still_leaving());
         assert_eq!(displays.status(false)["supported"], json!(cfg!(windows)));
+    }
+
+    #[test]
+    fn an_unused_display_goes_after_a_while_and_at_once_when_its_viewer_left() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        // in use it stays; unused, it goes KEEP_UNUSED later, and that is said once
+        let mut leaving = Leaving::default();
+        assert!(!leaving.due_now(true, true, at(0)));
+        assert!(!leaving.due_now(true, false, at(1)));
+        assert!(!leaving.due_now(true, false, at(15)));
+        assert!(leaving.due_now(true, false, at(16)));
+        assert!(!leaving.due_now(true, false, at(17)), "said once");
+        // taken back in time, it stays, and the wait starts again
+        let mut leaving = Leaving::default();
+        assert!(!leaving.due_now(true, false, at(0)));
+        assert!(!leaving.due_now(true, true, at(10)));
+        assert!(!leaving.due_now(true, false, at(20)));
+        assert!(!leaving.due_now(true, false, at(34)));
+        assert!(leaving.due_now(true, false, at(35)));
+        // its viewer ended the session or was disconnected: at once
+        let mut leaving = Leaving::default();
+        assert!(!leaving.due_now(true, true, at(0)));
+        leaving.owner_gone = true;
+        assert!(leaving.due_now(true, false, at(1)));
+        // unless they control this computer again by then (another session of theirs): the wait starts afresh
+        let mut leaving = Leaving { owner_gone: true, ..Leaving::default() };
+        assert!(!leaving.due_now(true, true, at(0)));
+        assert!(!leaving.due_now(true, false, at(1)));
+        assert!(leaving.due_now(true, false, at(16)));
+        // virtual displays switched off: at once, in use or not
+        let mut leaving = Leaving::default();
+        assert!(leaving.due_now(false, true, at(0)));
     }
 }

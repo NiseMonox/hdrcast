@@ -363,6 +363,10 @@ pub struct JoinAnswer {
     pub candidates: Vec<String>,
     /// The host's device, its exchange key and its signature (0.3.1 on, docs/design.md §8.10).
     pub device: Option<DeviceProof>,
+    /// With a refusal: the viewer may ask again in this many seconds, as the host's user disconnected it a moment
+    /// ago (0.3.17 on; 0 = not said, and not written). Outside what the device signs: the group's envelope covers
+    /// it, and older viewers never read it.
+    pub wait_s: u32,
 }
 
 impl JoinAnswer {
@@ -382,6 +386,9 @@ impl JoinAnswer {
         p.insert("ok".to_string(), Value::from(self.ok));
         p.insert("reason".to_string(), Value::from(self.reason.as_str()));
         p.insert("cands".to_string(), Value::from(self.candidates.clone()));
+        if self.wait_s > 0 {
+            p.insert("wait".to_string(), Value::from(self.wait_s));
+        }
         if let Some(device) = &self.device {
             device.write(&mut p);
         }
@@ -397,6 +404,7 @@ impl JoinAnswer {
             reason: text(p, "reason").unwrap_or("").to_string(),
             candidates: candidates(field(p, "cands")),
             device: DeviceProof::read(p, false),
+            wait_s: integer(p, "wait").and_then(|w| u32::try_from(w).ok()).map_or(0, |w| w.min(3600)),
         };
         (a.session_id == expected_sid).then_some(a)
     }
@@ -462,8 +470,25 @@ mod tests {
         let join = JoinRequest { session_id: "S".into(), viewer_id: "V".into(), name: "n".into(), time_ms: 3, candidates: vec![], latency_ms: 3500, overhead_percent: 50, remote_control: false, device: None, keyframes: false, low_latency: false, bitrate_kbps: None };
         assert_eq!(Value::Object(join.to_payload()).to_string(), r#"{"v":1,"t":3,"sid":"S","viewer":"V","name":"n","cands":[],"latency":3500,"overhead":50}"#);
 
-        let answer = JoinAnswer { session_id: "S".into(), time_ms: 4, ok: false, reason: JoinAnswer::REASON_FULL.into(), candidates: vec![], device: None };
+        let answer = JoinAnswer { session_id: "S".into(), time_ms: 4, ok: false, reason: JoinAnswer::REASON_FULL.into(), candidates: vec![], device: None, wait_s: 0 };
         assert_eq!(Value::Object(answer.to_payload()).to_string(), r#"{"v":1,"t":4,"sid":"S","ok":false,"reason":"full","cands":[]}"#);
+    }
+
+    #[test]
+    fn how_long_to_wait_is_written_only_when_said_and_read_back() {
+        let refused = JoinAnswer { session_id: "S".into(), time_ms: 4, reason: JoinAnswer::REASON_DENIED.into(), ..JoinAnswer::default() };
+        let plain = Value::Object(refused.to_payload()).to_string();
+        assert!(!plain.contains(r#""wait""#), "not said, not written: as before 0.3.17 ({plain})");
+        assert_eq!(JoinAnswer::from_payload(&refused.to_payload(), "S").unwrap().wait_s, 0);
+        let waiting = JoinAnswer { wait_s: 42, ..refused.clone() };
+        let text = Value::Object(waiting.to_payload()).to_string();
+        assert!(text.ends_with(r#","cands":[],"wait":42}"#), "{text}");
+        assert_eq!(JoinAnswer::from_payload(&waiting.to_payload(), "S"), Some(waiting));
+        let mut silly = refused.to_payload();
+        silly.insert("wait".to_string(), Value::from(-5));
+        assert_eq!(JoinAnswer::from_payload(&silly, "S").unwrap().wait_s, 0);
+        silly.insert("wait".to_string(), Value::from(86_400));
+        assert_eq!(JoinAnswer::from_payload(&silly, "S").unwrap().wait_s, 3600, "an hour at most");
     }
 
     #[test]
