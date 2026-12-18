@@ -869,8 +869,12 @@ mac   = b64u(HMAC-SHA256(serverKey, METHOD + "\n" + PATH_AND_QUERY + "\n" + ts +
   否则 Windows 出站会用临时地址，与公布的候选对不上。
 - IPv4：绑 `0.0.0.0`（任意端口；主播设了固定端口时用它，见下）；候选为出口局域网地址（connect `8.8.8.8:53` 取源地址，只对同一局域网有用），以及（可选）经信令服务器 UDP 回显得到的公网映射。
 - UDP 回显（可选，默认端口 18651）：请求 `"HDRCECHO"` + 16 字节 nonce；回复 `"HDRCECHO"` + nonce + 族（4 或 6，1 字节）+ 端口（大端 2 字节）+ 地址（4 或 16 字节）。
-  没回复时写一次日志并重试（主播每分钟一次，直到拿到为止）。观众**每次加入前**都重做一次（0.2.4 起）：NAT 映射可能在两次加入
-  之间过期换端口。拿不到时观众的失败提示说 "the host offered no public IPv4 address"，而不是笼统的 "IPv6 only"。
+  观众在每次加入前重新探测。0.3.15 起，主播在心跳线程约每 30 s 复查映射，变化时更新公告和后续加入应答，固定端口候选也跟随公网 IP 更新。
+  回显暂时失败时保留上一次的映射，记一次日志，每分钟重试。IPv4 打洞 15 s 未收到有效控制包时，主播提前复查。
+- **空闲换端口**（0.3.15 起）。没有人在看时，若 90 s 内连续两次打洞没有回应，主播用新套接字探测回显。只在没有观众、没有连接中的会话、
+  没有待批准请求，且使用自动端口、没有有效的路由器转发时尝试。新端口收到回显后再次检查，仍空闲才切换并发布候选，保留群组、授权和编码器。
+  新端口无法使用时继续用旧的。换端口后或新端口探测失败后至少等 60 s 才能再尝试，连通即清零连续失败次数。
+  打洞失败日志中的 `PUNCH sent` 是本机套接字接受的探测包数，接收计数只含通过会话认证的 `PUNCH` 和 `PUNCH_ACK`。
 - **路由器端口转发**（UPnP IGD v1/v2，`RouterPortMapping`，0.2.4 起）：主播开播、观众观看期间，从局域网地址向 `239.255.255.250:1900`
   发 SSDP 搜索（InternetGatewayDevice:1/2、WANIPConnection:1/2、WANPPPConnection:1）→ 读 LOCATION 的设备描述（不处理 DTD）找
   WANIPConnection / WANPPPConnection 的 controlURL → `GetExternalIPAddress` → `AddPortMapping`（UDP，外部端口 = IPv4 socket 端口，
@@ -1186,7 +1190,8 @@ answer: "hdrcast/v1/answer-device" gid  sid  t  ok(true|false)  reason  cands  �
   这个段只在主播允许期间启用（拖拽不会拖动播放器窗口：`--window-dragging=no` 一直开着，§3.1）；`Ctrl+Alt+ENTER`（本地切全屏）和 `Ctrl+Alt+O`
   （悬浮窗，§3.3）留给播放器自己，`Esc` 和其余的键都给主播。窗口的关闭按钮不是键，控制时也是停止观看。
 - mpv 报的字符已经带了 Shift（`A`、`!`），修饰键只作为别的键的前缀出现（`Ctrl+c`），单独按 Shift / Ctrl 不会上报。
-  Mac 观众另外自己读系统的修饰键，单独按、按住都能到主播（0.3.12 起，见下面"Mac 的键盘"）；单独点一下 `Shift` 两种观众都能到（0.3.13 起，见下面"单独点一下 Shift"）。
+  Mac 观众另外自己读系统的修饰键，单独按、按住都能到主播（0.3.12 起，见下面"Mac 的键盘"）；单独点一下 `Shift` 两种观众都能到（0.3.13 起，见下面"单独点一下 Shift"）；
+  Mac 观众按 `Caps Lock` 主播也按一下（0.3.14 起，见下面"Caps Lock"）。
 - 播放器有没有键盘：观察 mpv 的 `focused` 属性（Windows：窗口的 `WM_SETFOCUS` / `WM_KILLFOCUS`；macOS：mpv 是不是前台程序，`NSApp.isActive`）。
   用在观众自己读的修饰键和剪贴板（§9.3）上；mpv 没说之前当作没有（Windows 上剪贴板当作有）。
 
@@ -1207,6 +1212,8 @@ answer: "hdrcast/v1/answer-device" gid  sid  t  ok(true|false)  reason  cands  �
   单独的修饰键（0.3.12 起，Mac 观众）是 0x120000 + 修饰键位（Ctrl 0x120002、Alt 0x120004、Meta 0x120008），键下 / 键上，
   参数 1 表示"不是用户松开的，是观众替他松开的"（播放器失去了键盘）。`Shift` 是 0x120001（0.3.13 起，两种观众），只作为一次点按出现：键下后紧跟键上。
   0.3.11 及以前的主播不认识这些键码，跳过，和以前一样；0.3.12 的主播已经认得 0x120001。
+  `Caps Lock` 是 0x120010（0.3.14 起，Mac 观众），也只作为一次按键出现（键下紧跟键上）；0.3.13 及以前的主播跳过。它不放进命名键：mpv 没有这个键名，
+  0.3.14 之前装好的输入程序（§9.1）遇到不认识的键码会断开连接。
 
 **主播端执行**（`HostControl` + `Injector`）：
 
@@ -1244,6 +1251,21 @@ answer: "hdrcast/v1/answer-device" gid  sid  t  ok(true|false)  reason  cands  �
   - 不算的：播放器拿到键盘时已经按着的（`Shift` + 点击进窗口）；松开之前播放器失去了键盘的；和别的修饰键一起按的，所以 `Ctrl+Shift`、`Alt+Shift`
     （Windows 切键盘布局）到不了主播。Mac 的右 `Option`（AltGr）不在读数里，和它一起单按的 `Shift` 也会发。
   - 每次会话第一次发出时日志说一句 `[control] a Shift pressed by itself went to the host (input methods switch language on it)`。
+- **`Caps Lock`**（0.3.14 起，Mac 观众；主播也要 0.3.14）。mpv 不报 `Caps Lock`，0.3.13 及以前在 Mac 上按它，主播那边没反应。
+  Mac 的 `Caps Lock` 每按一次就在开、关之间切一次（没开"用大写锁定键切换 ABC 输入法"时），所以播放器有键盘时，观众在上面那个读数里看 Caps Lock 位
+  （`kCGEventFlagMaskAlphaShift`，0x10000），每变一次就发一个 `Caps Lock` 键下、紧跟一个键上；主播照着按一下自己的 `Caps Lock`
+  （Windows 注入 `VK_CAPITAL`，带扫描码），它在主播那边起什么作用就起什么作用（大写锁定、输入法的切换）。
+  - 只转发"按了一下"，不让两边的状态一样：播放器拿到键盘时 Mac 是开是关不算按键，在别的窗口里、收回控制期间按的也不算。字母照 mpv 报的发
+    （Mac 上的 mpv 用 `charactersIgnoringModifiers`，按苹果的说明只算 Shift、不算 Caps Lock，没在真机上验证），大小写由主播自己的 `Caps Lock` 决定。
+  - 按住 `Shift` 时按的 `Caps Lock` 让这次 `Shift` 不算单独点按；单独点的 `Shift` 刚松开、还没发出去时按 `Caps Lock`：先发 Shift，再发 Caps Lock。
+  - Windows 观众不转发：Windows 交给 mpv 的字符已经按观众本机的大写锁定变过大小写，主播再按一次会把字母又翻回去。Windows 观众的 `Caps Lock` 照旧只在本机起作用。
+    Mac 观众开"用大写锁定键切换 ABC 输入法"时，短按只切 Mac 的输入法、不改这一位，主播收不到；长按打开大写锁定时才收到。
+  - Windows 主播的 `Caps Lock` 总由 HdrCast 自己按，不经过输入服务（§9.1 的协议里没有它）：交给输入服务、还没打出来的键先打（最多等 20 ms）再按。
+    所以以管理员身份运行的窗口在前台时按不到，这时日志说一句
+    `[control] the viewer's Caps Lock does not reach a window of a program run as administrator (the HdrCast input service cannot press it)`。
+    Mac 主播不理会（macOS 上程序发出的 `Caps Lock` 键切不了大写锁定）。
+  - 每次会话第一次发出时观众日志说一句 `[control] Caps Lock went to the host: each press of it here presses the host's`；主播是 dry run 时日志写
+    `Caps Lock down` / `up`。
 - **指针在哪块显示器上**（`ControlHub`）：两路流（观看的、控制模式的 §11）启动时都把采集的显示器（引擎认的名字，如 `\\.\DISPLAY2`）告诉它，
   它查出这块显示器的矩形，之后放进来的会话都按它换算。0.3.7 的控制模式漏了这一步（0.3.8 修好）：只开控制模式时指针一直落在默认的 (0,0) 1920×1080 上，
   在左上角的 4K 屏上只走到观众所指位置的一半，离左上角越远偏得越多。有会话时每秒按名字重查一次矩形（分辨率和排列会变，Sunshine、Parsec
@@ -1286,7 +1308,7 @@ answer: "hdrcast/v1/answer-device" gid  sid  t  ok(true|false)  reason  cands  �
   向服务管理器注册服务 `HdrCastInput`（`CreateServiceW`：LocalSystem、按需启动、命令行里程序带引号），并设服务的访问控制：SYSTEM 和管理员照默认，装它的这个用户只能**查询和启动**，不能停止、修改、删除。
   关掉开关就是同样的 `uninstall`（停服务、删服务、删这两个文件和空文件夹；用应用旁边那份来跑，装好的那份删不掉自己）。服务管理器是直接调 API 问的，不看任何工具的输出，所以和系统语言无关。
 - **协议**（`elevated::Frame`）：1 字节标签 + 定长字段，小端：`Hello`（显示器 x、y、宽、高，各 f64）、`Pointer`（x、y，u16）、`Button`（键、按下）、`Wheel`（轴、i16）、
-  `Modifier`（位、按下）、`Key`（`Key::code()`，u32；按下）。协议号写在管道名里：应用和输入进程不一致时互相看不见；设置页拿装好时写下的协议号和这一版比，
+  `Modifier`（位、按下）、`Key`（`Key::code()`，u32；按下）。`Caps Lock`（0.3.14，§9）不在里面：应用自己按。协议号写在管道名里：应用和输入进程不一致时互相看不见；设置页拿装好时写下的协议号和这一版比，
   不一致就显示"重新设置"。
 - **信任**。输入进程听从"这个用户自己的进程"写进管道的输入，不再多问：等于允许这个用户的普通程序越过 UAC 去操作管理员窗口（微软不把 UAC 当安全边界；Parsec 的服务也是同一个交换）。
   它能做的只有输入；只在有人被授予控制时才会被启动（服务按需启动），45 s 后自己退出；它是 SYSTEM，所以：程序放在 Program Files、令牌去掉全部特权、不碰安全桌面。设置页默认关着。
@@ -1321,9 +1343,10 @@ answer: "hdrcast/v1/answer-device" gid  sid  t  ok(true|false)  reason  cands  �
  9  ..  ChaCha20-Poly1305(key = controlKey(sid), nonce = kind || 0 0 0 || counter, aad = "HDRCCTL1")
 ```
 
-- 列表明文：版本 1、已回答的最后一个选择的序号（u32，0 = 还没有）、标志（bit0 = 那次选择做不到：没有这块屏了）、正在分享的那块的 id（0xff = 不在列表里）、
-  块数（≤ 8），然后每块：id（主播的采集序号）、宽、高、刷新率 Hz（各 u16）、标志（bit0 = 开着 HDR）、名字的长度和名字（UTF-8，≤ 48 字节，在字符之间截断）。
-  选择明文：版本 1、序号（u32，每个会话从 1 起）、要的那块的 id。
+- 列表明文：版本 1、已回答的最后一个选择的序号（u32，0 = 还没有）、标志（bit0 = 那次选择做不到：没有这块屏了；0.3.16 起 bit1 和 bit4～6 说虚拟显示器，§9.4）、
+  正在分享的那块的 id（0xff = 不在列表里）、块数（≤ 8），然后每块：id（主播的采集序号；0xfe = 虚拟显示器，§9.4）、宽、高、刷新率 Hz（各 u16）、
+  标志（bit0 = 开着 HDR）、名字的长度和名字（UTF-8，≤ 48 字节，在字符之间截断）。
+  选择明文：版本 1、序号（u32，每个会话从 1 起）、要的那块的 id；要虚拟显示器的选择是版本 2（§9.4）。
 - 主播对控制它的观众：列表一变（分享的那块换了、有屏插拔）马上发，否则每秒发一次；显示器列表每秒重读一次。观众：选择每 250 ms 重发，直到列表回答了它；
   回答之后悬浮窗写"正在切换…"，直到主播分享的就是它（主播重启采集要一两秒，最多等 8 s），被拒绝就马上不等了。同一个选择主播只做一次。
 - 兼容：0.3.8 及以前的主播从不发列表，悬浮窗里就没有这一栏；旧观众打不开 'D'（不是它两个方向里的报文），直接丢掉。
@@ -1370,6 +1393,61 @@ ack    1 | 3 | serial u32 | 这之前的块都到了 u32 | 之后 64 块的位�
   Mac 只做过 aarch64-apple-darwin 的类型检查，macOS 会不会问、问了之后什么样也没见过。见 windows-checklist §20、macos-checklist §19。
   有单元测试的：传输协议（丢包、乱序、大图、旧版本、设置关着）、PNG 的编码解码、两边的同步逻辑（假的剪贴板：两边互相粘贴、观众失去键盘时不读、设置关着或没有控制时什么都不动）。
 
+### 9.4 虚拟显示器：和观众的屏幕一模一样（0.3.16 起，Windows 主播）
+
+像 Vibepollo / Apollo 本地串流时的虚拟主屏（Vibepollo 的 `extended_primary_isolated`）：控制模式的观众拿到控制权后，Windows 主播用 SudoVDA 虚拟一块
+和观众屏幕一样的显示器（分辨率、刷新率、缩放、HDR），设成主屏，别的显示器挪到一边，两路流都分享它；观众的播放器自动全屏，画面和屏幕一个像素对一个像素。
+`crates/capture/src/virtual_display.rs`（模式、排列的算法）和 `crates/capture/src/win/virtual_display.rs`（驱动、排列、缩放、HDR），
+`app/src/virtual_display.rs`（同时只有一块、归谁、崩溃后的清理），`share.rs` 的 `share_virtual_display` / `remove_virtual_display`，
+`control_viewer.rs`（量屏幕、自动要、全屏）。
+
+- **开关**。主播：开播 → 控制模式 → **虚拟显示器**（`sender.json` 的 `virtualDisplay`，默认关：它会重新排列这台电脑的显示器；只在提供控制模式时有）。
+  观众：观看 → 连接 → 模式选"控制"后的 **虚拟显示器**（`receiver.json` 的 `virtualDisplay`，默认开）。只有 Windows 主播能做（Mac 没有这样的驱动）；
+  Mac 和 Windows 观众都能要。
+- **驱动**：SudoVDA（SudoMaker 的 Virtual Display Adapter，MIT；装 Apollo 时一起装）。普通程序就能打开（设备的 ACL 允许所有用户读写），
+  不用管理员；Vibepollo 自己的 Sunshine Virtual Display Driver 的控制接口只给 SYSTEM，HdrCast 打不开。按它的设备接口 {e5bcc234-1e0c-418a-a0d4-ef8b7501414d} 找，
+  协议版本要 0.2 起（`GET_PROTOCOL_VERSION`）。用 DeviceIoControl：ADD（宽、高、刷新率 mHz、GUID、名字、序列号）回适配器 LUID 和 target；REMOVE（GUID）；
+  SET_RENDER_ADAPTER（LUID）；PING。驱动的看门狗在它的超时（`GET_WATCHDOG` 读出，几秒）内收不到 ping 就删掉它所有的显示器，所以有显示器期间 `virtual-display` 线程每三分之一个超时 ping 一次；
+  HdrCast 崩溃了，几秒后驱动自己删掉，Windows 把显示器恢复原样。做出来的那块的 GUID 记在设置文件夹的 `virtual-display.txt` 里，删掉后才删记录；
+  启动时有记录（崩溃时别的程序让驱动一直醒着）就先删掉那块。
+- **别的程序的虚拟显示器**：有别的程序的虚拟显示器亮着（`ROOT\DISPLAY` 适配器上有不是我们的活动路径，比如 Vibepollo 自己的 Sunshine Virtual Display Driver
+  正在串流）就不做（`busy`）：两个程序会抢着排列显示器。Vibepollo 在 Moonlight 断开后只是暂停会话，
+  虚拟屏和排列都留着等重连，这时也算在用。
+- **同一个观众同一块屏**：GUID 是 sha256("HdrCast virtual display\0" + 观众的身份) 的前 16 字节（身份是设备密钥，没有就是 peer id），序列号是 "H" + 12 个十六进制数；
+  Windows 按它记住那块屏的设置（比如 HDR 下 SDR 内容的亮度）。
+- **观众的屏幕**：mpv 说播放器在哪块屏上（`display-names`：Windows 是 GDI 名，Mac 是产品名）和缩放（`display-hidpi-scale`）；大小、刷新率、HDR 取观众自己的显示器列表里那一块
+  （Windows：DXGI 的像素；Mac：Quartz 当前模式的像素大小、NSScreen 的 EDR 余量 > 1 算 HDR），找不到就用 mpv 的 `display-width/height/fps`。
+  再整理成主播会做的样子：偶数、640～8192、23～500 Hz（不知道就 60）、缩放取最近的 Windows 档位（100、125、…、500）。屏幕 1 s 不变才量，
+  日志 `[control] the player is on a screen of 3024x1964 at 120 Hz, scaled 200 %, HDR`。
+- **观众什么时候要**：开关开着、在控制模式里、拿到控制权、主播说能做，就要一次（每次重新拿到控制权再要一次；分享着虚拟屏时播放器挪到别的屏上，就按新屏再要一次）。
+  用户自己点了别的显示器、或者主播做不了，就不再自己要（悬浮窗写原因，灰色）。主播分享出它时，播放器全屏一次。悬浮窗的显示器那一栏最后多一个 **虚拟显示器**，
+  点它就要（按这块屏）。
+- **主播怎么做**（一次一个，拿着两路流的启动锁）：打开驱动、看协议、开始 ping、记下各显示器的位置、让 NVIDIA 显卡画它（NVENC 在那块卡上编码；
+  `SET_RENDER_ADAPTER`）、ADD、等它出现（≤ 6 s），然后一次 `ChangeDisplaySettingsEx` 应用：它的模式（刷新率取最近的）、它在 (0,0) 当主屏、别的显示器整体平移，
+  让最靠左上的角落正好在它的右下角（只碰一个角：鼠标从边上走不过去，"isolated"）。再设缩放（DISPLAYCONFIG 未公开的 DPI 读写）和 HDR（`SET_HDR_STATE`，
+  旧系统 `SET_ADVANCED_COLOR_STATE`）；主播设了"始终 SDR"就做 SDR 的。然后等 DXGI 按它的大小列出它、并且 0.5 s 不变（≤ 5 s：刚出现的屏 Windows 还在设模式、缩放和 HDR，
+  采集引擎打不开就会退出；一直没列出来就删掉它，回答 failed；不是 NVIDIA 在画它时日志说一句，画面要在两块显卡之间拷贝），两路流在它上面重启，用它自己的大小
+  （不按"分辨率"缩小），指针限制在它上面。`sender.json` 里选的显示器不变（它不保存）。日志 `[virtual] making a virtual display for <观众>: <模式>`、
+  `[control] <观众> switched the shared display to a virtual display like their screen (<模式>)`。同一个观众换了模式就重做（REMOVE 再 ADD），一样就留着。
+- **同时只有一块**：别的观众在用时，再有人要就拒绝（`taken`）。
+- **什么时候删**：控制着的观众选了别的显示器（流先过去再删）；做它的观众不再控制这台电脑 15 s 后（断开、交还控制；15 s 内回来的拿回同一块）；主播关掉开关时马上；
+  停止分享、退出 HdrCast 时。顺序：两路流先回到设置里选的显示器（每次启动都等旧引擎停下，所以没有引擎还在采要消失的屏），再 REMOVE、等它消失（≤ 4 s），
+  Windows 2 s 内没自己恢复原来的排列就按记下的位置摆回去；重读显示器列表，DXGI 顺序里号码变了的流再重启一次。日志 `[virtual] removing <观众>'s virtual display ...: <原因>`。
+- **HDR 下桌面的亮度**：虚拟屏开着 HDR 时，桌面这些 SDR 内容有多亮，听 Windows 给这块屏的"SDR 内容亮度"（设置 → 系统 → 屏幕 → HDR）。
+  Windows 按显示器的身份记住它（`MonitorDataStore` 里的 `SDRWhiteLevel`）；每个观众的虚拟屏身份固定，观众那边桌面偏暗或发白时，在主播上调一次就一直这样。
+- **别的显示器上的窗口**：观众的鼠标只在虚拟屏里，够不着别的屏上的窗口（比如新开的程序出现在它上次待的屏上）。可以在主播上用在虚拟屏上放按钮的移窗工具：
+  SudoVDA 的显示器在设备路径里带 EDID 厂商码 SMK（`\\?\DISPLAY#SMK…`），这类工具按它认出虚拟屏，HdrCast 不用配合。
+- **报文**（§9.2 的 'D' / 'd'）：列表的标志 bit1 = 能做虚拟显示器，bit4～6 = 为什么不能或上次为什么没做（1 off 主播没开，2 noDriver 没有驱动，3 busy 别的程序的虚拟屏亮着，
+  4 failed 做失败，5 taken 别的观众在用）；做好的虚拟显示器在列表里的 id 是 0xfe（占第 8 个位置）。要虚拟显示器的选择（17 字节）：
+  版本 2、序号 u32、0xfe、宽 u16、高 u16、刷新率 mHz u32、缩放 % u16、标志（bit0 = HDR）。主播分享 0xfe 并且大小就是要的那样、被拒绝、或 20 s 后，悬浮窗不再写"正在切换…"。
+- **兼容**：旧观众只看 bit0，把虚拟显示器当成一块叫 "Virtual display" 的普通显示器（能选回它）；旧主播从不设 bit1，就没有这个按钮。
+- **实测**（2026-12-17，主播和观众在同一台 Windows 上，SudoVDA 协议 0.2.1，RTX 4090 + 三块显示器，输入不注入）：观众的屏幕量成
+  3840x2160、240 Hz、150 %、HDR；要了 2.4 s 后主播就在分享它（做屏 0.15 s、排列 1.2 s、缩放和 HDR、等稳定 0.6 s），NVIDIA 在画，NVENC 零拷贝；
+  观众自动全屏、HDR 直通。第一次打开 HDR 时观众停了约 2.8 s 等关键帧，再做同一块屏时 Windows 记得缩放和 HDR，几乎不停。选回物理屏：流先过去、
+  不到 0.5 s 删掉，Windows 自己把排列恢复原样；再选回来还是同一个 `\\.\DISPLAYn`；交还控制 15 s 后删掉，排列和之前逐项一样。在虚拟屏上放按钮的移窗工具
+  认出了它，删掉后它也退出。**还没验证**：Mac 观众（刘海屏全屏时用的是刘海下面的区域，画面会略缩小一点）、真的鼠标输入、播放器换屏、崩溃后看门狗删屏、
+  别的程序在用、两个观众、旧观众、HDR 下的桌面亮度。见 windows-checklist §25、macos-checklist §22。
+
 ## 10. macOS（0.3.0 起；Mac 版在 `fix/macos-first-run` 分支，观看已在真机上验证）
 
 | Windows | macOS |
@@ -1386,7 +1464,7 @@ ack    1 | 3 | serial u32 | 这之前的块都到了 u32 | 之后 64 块的位�
 | Windows 防火墙规则 + **放行…** | 没有对应物（界面不显示这一栏）；UPnP 照做 |
 | 稳定 IPv6 地址：`GetAdaptersAddresses` 的 SuffixOrigin / DAD 状态 | `getifaddrs` + `SIOCGIFAFLAG_IN6`（跳过 temporary / deprecated） |
 | `SendInput` | Quartz 事件（`CGEventPost`），需要"辅助功能"授权；字符键按 US 键位表给键码，表里没有的当 Unicode 文本；双击靠自己数点击次数；滚轮一格 = 3 行，不足一行的量累积起来（观众用触控板时一步只有零点几格） |
-| 观众的 `Ctrl`、Win 键 | Mac 观众：`Command` 当 `Ctrl`、`Control` 当 Win 键（主播不是 Mac 时，0.3.9 起，§9）；mpv 的菜单快捷键关掉（`--macos-menu-shortcuts=no`）。单独的修饰键：播放器有键盘时读 `CGEventSourceFlagsState(HIDSystemState)`（0.3.12 起，§9）；Windows 观众读 `GetAsyncKeyState`，只用来发单独点一下的 `Shift`（0.3.13 起） |
+| 观众的 `Ctrl`、Win 键 | Mac 观众：`Command` 当 `Ctrl`、`Control` 当 Win 键（主播不是 Mac 时，0.3.9 起，§9）；mpv 的菜单快捷键关掉（`--macos-menu-shortcuts=no`）。单独的修饰键：播放器有键盘时读 `CGEventSourceFlagsState(HIDSystemState)`（0.3.12 起，§9）；Windows 观众读 `GetAsyncKeyState`，只用来发单独点一下的 `Shift`（0.3.13 起）；Mac 观众用同一个读数里的 Caps Lock 位转发 `Caps Lock`（0.3.14 起） |
 | 剪贴板：`GetClipboardSequenceNumber` + arboard | `NSPasteboard.changeCount` + 类型列表，PNG 原样读；读内容可能被系统问用户（macOS 15.4 起的预览功能，§9.3） |
 | 悬浮窗：`EnumWindows` 找 mpv 的窗口，切到别的程序就藏起来 | `CGWindowListCopyWindowInfo` 找 mpv 的窗口，别的程序的窗口压到悬浮窗时藏起来；mpv 用 `--native-fs=no` 在同一个 Space 里全屏（0.3.9 起，§3.3） |
 | 剪贴板里有邀请时自动提示 | 不做（macOS 会向用户报告每一次读剪贴板）；用 **我有邀请码** / **粘贴邀请码** |
@@ -1445,7 +1523,7 @@ ack    1 | 3 | serial u32 | 这之前的块都到了 u32 | 之后 64 块的位�
   编码用的微秒数，后面是 HEVC 访问单元（Annex B，关键帧前带 VPS / SPS / PPS）。长度在前，应用读到一帧就知道一帧结束了，不用等下一帧。没有 ffmpeg、
   没有分发器和 remux 子进程。stdin 照旧收 `keyframe` 和 `bitrate`。
 - **声音**。引擎的声音管道（f32、48 kHz、立体声）也由应用自己读，切成 5 ms 的 16 bit PCM 包。不压缩（约 1.5 Mbit/s）：不用另起 ffmpeg，
-  观众那边也不用解码器。
+  观众那边也不用解码器。0.3.15 起以整包为单位读管道，采集重启时延续音频序号，丢弃上一条管道末尾不完整的样本。
 - 应用（`app/src/low_latency_host.rs`）：第一位控制模式的观众被放进来时启动引擎（等第一帧出来再回答 join，和观看一样），最后一位走了 10 s 后停；
   引擎意外退出 1 s 后重启（帧号接着数，观众不会看到号往回走）。开播页改码率时直接发给运行中的编码器（`nvEncReconfigureEncoder`，不出关键帧），
   改别的（帧率、分辨率……）重启引擎；关掉"提供控制模式"会断开控制模式的观众。引擎启动和重启之前都把它采集的显示器告诉远程控制（§9"指针在哪块显示器上"）。
@@ -1496,8 +1574,10 @@ ack    1 | 3 | serial u32 | 这之前的块都到了 u32 | 之后 64 块的位�
   罪魁是 mpv 给硬解开的 4 个帧线程（`--hwdec-threads` 默认 4）：解码器按帧并行，就要压着 3 帧；交换链深度、`--video-sync`、`--vo=gpu` / `gpu-next`
   都只差 1～2 ms。观看模式有 1.5 s 的缓冲，这 50 ms 无所谓，所以没改。
 - **声音**：不经过 mpv（它的音频缓冲和同步会拖住画面），应用自己放（`hdrcast_capture::playback`：Windows 是 WASAPI 共享模式、自己的 48 kHz 16 bit 立体声
-  由系统转换，设备里只留约 20 ms；macOS 是 AudioQueue，3 个 10 ms 缓冲）。前面一个 30 ms 的抖动缓冲（`AudioJitter`）：丢的包补静音，太晚的扔掉，
-  网络一阵阵来时砍到目标值，两端声卡时钟的漂移靠偶尔（百分之一）丢一帧或重复一帧跟住。静音按钮作用在这里。
+  由系统转换，设备里只留约 20 ms；macOS 是 AudioQueue，3 个 10 ms 缓冲）。前面有一个 30 ms 的抖动缓冲（`AudioJitter`）。
+  0.3.15 起按序号给乱序包留位置，轮到播放时仍缺的包才算丢失。单个 5 ms 缺口用两侧波形的镜像交叉渐变，连续丢包时淡出至静音再淡入。
+  时钟漂移用双声道同步线性插值微调播放速度（±0.5%）。启停、缓冲耗尽和积压裁剪使用 2 ms 渐变，静音切换用 3 ms 渐变，换会话清理缓冲和序号。
+  每 15 s 有异常时写一行 `[ll] audio`，结束时写总计，包含收包、丢包、迟到或重复、乱序补回、积压裁剪和缓冲耗尽次数。
 - 观看页和悬浮窗在控制模式下显示：延迟（主播从采集到发出 + 半个往返；不含解码和显示）、显示的帧率、码率、丢失的帧和 FEC 补回的包；
   停帧等关键帧时说明。延迟预设不显示。
 
@@ -1528,5 +1608,5 @@ ack    1 | 3 | serial u32 | 这之前的块都到了 u32 | 之后 64 块的位�
 - **macOS 观众的播放和声音没在真机上跑过**（AudioQueue 只做过类型检查）；mpv 的 `--hwdec-threads=1` 对 VideoToolbox 是否同样必要也没量过。
 - 丢一帧就要等关键帧（一个往返左右，关键帧本身又大）；Sunshine 的参考帧失效（RFI，`nvEncInvalidateRefFrames`）能更快、更小地恢复，还没做。
 - 没有自适应码率，FEC 固定 20 %：丢包多的线路上画面会频繁停顿，这时应该降码率（观众自己可以要求，§8.13），或者用观看模式。
-- 声音不加 FEC，丢的包是一小段静音；不压缩，约 1.5 Mbit/s。
+- 声音不加 FEC，缺口用相邻波形平滑过渡，连续丢包仍会短暂静音。音频不压缩，约 1.5 Mbit/s。
 - 一个引擎的画面给所有控制模式观众，任何一位丢帧要来的关键帧大家都收到。

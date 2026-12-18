@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use crate::inject::{Injector, ScreenRect};
-use crate::keys::{Button, Key, Mods};
+use crate::keys::{Button, Key, Mods, CAPS_LOCK_CODE};
 use crate::wire::{Channel, EventKind, GrantState, HostMessage, ViewerMessage, RELEASED_UNUSED};
 
 /// The host's standing rule for viewers who ask for control.
@@ -57,6 +57,8 @@ pub struct HostControl {
     mods_held: u8,
     /// Modifiers in `mods_down` that another key, button or wheel step went down with since they went down.
     mods_used: u8,
+    /// The viewer's Caps Lock is down on this computer (between the down and the up of one press of it).
+    caps_down: bool,
     last_heard_us: i64,
     last_reply_us: i64,
     announce: u8,
@@ -82,6 +84,7 @@ impl HostControl {
             mods_down: 0,
             mods_held: 0,
             mods_used: 0,
+            caps_down: false,
             last_heard_us: 0,
             last_reply_us: i64::MIN / 2,
             announce: 0,
@@ -212,6 +215,10 @@ impl HostControl {
             self.applied_seq = seq;
             self.input_events += 1;
             let mods = self.host_mods(event.mods);
+            if event.code == CAPS_LOCK_CODE && matches!(event.kind, EventKind::KeyDown | EventKind::KeyUp) {
+                self.caps_lock_key(event.kind == EventKind::KeyDown);
+                continue;
+            }
             if let (EventKind::KeyDown | EventKind::KeyUp, Some(bit)) = (event.kind, Mods::of_key_code(event.code)) {
                 let down = event.kind == EventKind::KeyDown;
                 self.modifier_key(self.host_mods(bit), down, event.arg == RELEASED_UNUSED);
@@ -327,6 +334,19 @@ impl HostControl {
         }
     }
 
+    /// The viewer's Caps Lock went down or up: this computer's does what a press of it does here. Nothing keeps the
+    /// two the same (the viewer only says it was pressed).
+    fn caps_lock_key(&mut self, down: bool) {
+        if down == self.caps_down {
+            return;
+        }
+        self.caps_down = down;
+        self.injector.caps_lock(down);
+        if down {
+            self.mods_used |= self.mods_down;
+        }
+    }
+
     /// Keeps the Windows key or Alt (in `bits`, about to go up) from acting on its own ([`MASKS_LONE_MODIFIERS`]),
     /// unless another key went down with it already (then it does nothing on its own anyway).
     fn mask_lone(&mut self, bits: u8) {
@@ -349,6 +369,7 @@ impl HostControl {
                 self.injector.button(button, false);
             }
         }
+        self.caps_lock_key(false);
         self.mods_held = 0;
         // nobody let go of these: no Start menu for them
         self.mask_lone(self.mods_down);
@@ -363,7 +384,7 @@ impl HostControl {
 
     /// Timers. Returns a datagram to send, if one is due. Call every few tens of milliseconds.
     pub fn tick(&mut self, now_us: i64) -> Option<Vec<u8>> {
-        let holding = !self.held_keys.is_empty() || !self.held_buttons.is_empty() || self.mods_down != 0;
+        let holding = !self.held_keys.is_empty() || !self.held_buttons.is_empty() || self.mods_down != 0 || self.caps_down;
         if holding && now_us - self.last_heard_us > RELEASE_AFTER_US {
             self.release_all();
         }
@@ -416,6 +437,9 @@ mod tests {
                 Key::Named(n) => format!("{n:?}"),
             };
             self.0.lock().unwrap().push(format!("{name} {}", if down { "down" } else { "up" }));
+        }
+        fn caps_lock(&mut self, down: bool) {
+            self.0.lock().unwrap().push(format!("CapsLock {}", if down { "down" } else { "up" }));
         }
     }
 
@@ -939,6 +963,110 @@ mod tests {
             assert_eq!(rec.take(), ["mod1 down", "Enter down", "Enter up", "mod1 up"], "mac {mac}");
             assert_eq!(viewer.shift_taps(), 0);
         }
+    }
+
+    /// The system's reading of a Mac's Caps Lock and modifier keys, as the viewer app passes it on: Caps Lock first.
+    fn caps(viewer: &mut ViewerControl, host: &mut HostControl, now: &mut i64, on: Option<bool>, held: Option<u8>) {
+        *now += 1_000;
+        viewer.caps_lock(on);
+        viewer.modifiers(held, *now);
+        exchange(viewer, host, now, 2);
+    }
+
+    #[test]
+    fn a_macs_caps_lock_reaches_the_host_as_a_press_each_time_it_switches() {
+        let (mut viewer, mut host, rec, mut now) = keyboard_pair(true);
+        // what the player finds when it gets the keyboard is no press
+        caps(&mut viewer, &mut host, &mut now, Some(true), Some(0));
+        caps(&mut viewer, &mut host, &mut now, Some(true), Some(0));
+        assert!(rec.take().is_empty());
+        // each switch, off or on, is one press on the host, whatever the host's own Caps Lock says
+        caps(&mut viewer, &mut host, &mut now, Some(false), Some(0));
+        assert_eq!(rec.take(), ["CapsLock down", "CapsLock up"]);
+        caps(&mut viewer, &mut host, &mut now, Some(false), Some(0));
+        caps(&mut viewer, &mut host, &mut now, Some(true), Some(0));
+        assert_eq!(rec.take(), ["CapsLock down", "CapsLock up"]);
+        assert_eq!(viewer.caps_presses(), 2);
+        // letters still go as mpv reports them: the host's Caps Lock does to them what it does there
+        viewer.key_binding("d-", "a");
+        viewer.key_binding("u-", "a");
+        exchange(&mut viewer, &mut host, &mut now, 2);
+        assert_eq!(rec.take(), ["a down", "a up"]);
+
+        // switched while another window had the keyboard, or while control was given back: no press here
+        caps(&mut viewer, &mut host, &mut now, None, None);
+        caps(&mut viewer, &mut host, &mut now, Some(false), Some(0));
+        viewer.set_wants(false);
+        caps(&mut viewer, &mut host, &mut now, Some(true), Some(0));
+        viewer.set_wants(true);
+        exchange(&mut viewer, &mut host, &mut now, 3);
+        caps(&mut viewer, &mut host, &mut now, Some(false), Some(0));
+        assert!(rec.take().is_empty());
+        assert_eq!(viewer.caps_presses(), 2);
+
+        // with Command held: the press comes with it (Ctrl on a host that is not a Mac)
+        caps(&mut viewer, &mut host, &mut now, Some(false), Some(Mods::META));
+        caps(&mut viewer, &mut host, &mut now, Some(true), Some(Mods::META));
+        let_go(&mut viewer, &mut host, &mut now);
+        let (command, _) = command_and_control();
+        assert_eq!(
+            rec.take(),
+            [format!("mod{command} down"), "CapsLock down".into(), "CapsLock up".into(), format!("mod{command} up")]
+        );
+    }
+
+    #[test]
+    fn a_pcs_caps_lock_stays_on_the_pc() {
+        let (mut viewer, mut host, rec, mut now) = keyboard_pair(false);
+        for on in [false, true, false, true] {
+            caps(&mut viewer, &mut host, &mut now, Some(on), Some(0));
+        }
+        assert!(rec.take().is_empty());
+        assert_eq!(viewer.caps_presses(), 0);
+    }
+
+    #[test]
+    fn caps_lock_pressed_with_shift_is_no_lone_shift_and_a_lone_shift_before_it_goes_first() {
+        let (mut viewer, mut host, rec, mut now) = keyboard_pair(true);
+        caps(&mut viewer, &mut host, &mut now, Some(false), Some(0));
+        caps(&mut viewer, &mut host, &mut now, Some(false), Some(Mods::SHIFT));
+        caps(&mut viewer, &mut host, &mut now, Some(true), Some(Mods::SHIFT));
+        caps(&mut viewer, &mut host, &mut now, Some(true), Some(0));
+        let_go(&mut viewer, &mut host, &mut now);
+        assert_eq!(rec.take(), ["CapsLock down", "CapsLock up"]);
+        assert_eq!(viewer.shift_taps(), 0);
+
+        // Shift tapped by itself, then Caps Lock before the tap went out
+        caps(&mut viewer, &mut host, &mut now, Some(true), Some(Mods::SHIFT));
+        caps(&mut viewer, &mut host, &mut now, Some(true), Some(0));
+        caps(&mut viewer, &mut host, &mut now, Some(false), Some(0));
+        let_go(&mut viewer, &mut host, &mut now);
+        assert_eq!(rec.take(), ["mod1 down", "mod1 up", "CapsLock down", "CapsLock up"]);
+        assert_eq!(viewer.shift_taps(), 1);
+    }
+
+    #[test]
+    fn a_caps_lock_left_down_is_let_go_of_with_everything_else() {
+        use crate::wire::Event;
+        let rec = Recorder::default();
+        let mut host = HostControl::new(&KEY, Grant::Allow, Box::new(rec.clone()));
+        let mut channel = Channel::viewer(&KEY);
+        let down = Event { kind: EventKind::KeyDown, mods: 0, code: CAPS_LOCK_CODE, arg: 0 };
+        let msg = |first_seq: u32| ViewerMessage {
+            wants_control: true,
+            mac_keyboard: true,
+            pointer_x: 0,
+            pointer_y: 0,
+            pointer_inside: false,
+            first_seq,
+            events: vec![down],
+        };
+        host.on_datagram(&channel.seal(&msg(1).encode()), 10_000);
+        // a second down without an up in between presses nothing more
+        host.on_datagram(&channel.seal(&msg(2).encode()), 20_000);
+        assert_eq!(rec.take(), ["CapsLock down"]);
+        host.decide(false);
+        assert_eq!(rec.take(), ["CapsLock up"]);
     }
 
     #[test]

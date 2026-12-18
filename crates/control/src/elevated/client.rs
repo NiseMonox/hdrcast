@@ -29,6 +29,9 @@ const RETRY_EVERY: Duration = Duration::from_secs(5);
 /// How often Windows' refusal is looked for while the input program is not used, and how often it may be reported.
 const LOOK_EVERY: Duration = Duration::from_secs(2);
 const WARN_EVERY: Duration = Duration::from_secs(120);
+/// How long the input program may take to type what it was handed. Caps Lock, which this program presses itself
+/// ([`ElevatedInjector::caps_lock`]), waits until that long after the last of it, so that it does not overtake a key.
+const HELPER_CATCH_UP: Duration = Duration::from_millis(20);
 
 pub(crate) fn open(pipe: &str) -> std::io::Result<std::fs::File> {
     std::fs::OpenOptions::new().access_mode(WRITE_ONLY).open(pipe)
@@ -98,6 +101,10 @@ pub(crate) struct ElevatedInjector {
     retry_at: Instant,
     looked_at: Instant,
     warned_at: Option<Instant>,
+    /// When something was last handed to the input program.
+    handed_at: Option<Instant>,
+    /// It has been said that Caps Lock cannot reach a window of a program run as administrator.
+    caps_told: bool,
 }
 
 impl ElevatedInjector {
@@ -113,6 +120,8 @@ impl ElevatedInjector {
             retry_at: now,
             looked_at: now,
             warned_at: None,
+            handed_at: None,
+            caps_told: false,
         }
     }
 
@@ -182,6 +191,7 @@ impl ElevatedInjector {
             frame.encode(&mut bytes);
             if file.write_all(&bytes).is_ok() {
                 *told = self.display;
+                self.handed_at = Some(Instant::now());
                 return true;
             }
             *slot = None;
@@ -250,6 +260,25 @@ impl Injector for ElevatedInjector {
         if !self.via_helper(Frame::Key(key, down)) {
             self.direct.key(key, down);
         }
+    }
+
+    /// Always pressed by this program: the input program has no frame for it (one set up before 0.3.14 would drop
+    /// the connection over a key it does not know), so it does not reach a window of a program run as administrator.
+    fn caps_lock(&mut self, down: bool) {
+        if down {
+            // keys handed to the input program a moment ago may not be typed yet: they go first, or one of them
+            // could come out in the other case
+            if let Some(wait) = self.handed_at.and_then(|at| HELPER_CATCH_UP.checked_sub(at.elapsed())) {
+                std::thread::sleep(wait);
+            }
+            if !self.caps_told && self.link.pipe.lock().unwrap().is_some() && input_is_blocked() {
+                self.caps_told = true;
+                (self.notices)(
+                    "[control] the viewer's Caps Lock does not reach a window of a program run as administrator (the HdrCast input service cannot press it)",
+                );
+            }
+        }
+        self.direct.caps_lock(down);
     }
 
     fn activate(&mut self, on: bool) {

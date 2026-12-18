@@ -14,7 +14,7 @@ use hdrcast_core::GroupKeys;
 
 use crate::control_packet::{self, PeerRole};
 use crate::link_base::{LinkAddresses, LinkCore, LinkEvents};
-use crate::peer_session::{LinkState, PeerSession};
+use crate::peer_session::{LinkState, PeerSession, PunchStats};
 use crate::side_channel;
 use crate::srt_monitor::{SrtMonitor, SrtStats};
 use crate::udp_channel::{mono_clock, UdpChannel};
@@ -28,6 +28,7 @@ pub struct HostSessionInfo {
     pub tag: Option<String>,
     pub state: LinkState,
     pub reason: String,
+    pub punch: PunchStats,
     pub path: String,
     pub path_is_ipv6: bool,
     /// The path is an address the viewer never advertised: its router picked a new port for this PC.
@@ -435,7 +436,7 @@ impl LinkEvents for Inner {
     fn on_tick(&self, now_us: i64) {
         let entries: Vec<Arc<Entry>> = lock(&self.sessions).by_sid.values().cloned().collect();
         for entry in entries {
-            self.core.send_all(&entry.session.tick(now_us));
+            self.core.send_tick(&entry.session, now_us);
             if entry.session.is_over() {
                 {
                     let mut sessions = lock(&self.sessions);
@@ -461,6 +462,7 @@ fn info(entry: &Entry) -> HostSessionInfo {
         tag: entry.tag.clone(),
         state: entry.session.state(),
         reason: entry.session.reason(),
+        punch: entry.session.punch_stats(),
         path: path.map(|p| endpoint::format(&p)).unwrap_or_default(),
         path_is_ipv6: path.is_some_and(|p| p.is_ipv6()),
         path_learned: path.is_some_and(|p| !entry.session.is_advertised(p)),

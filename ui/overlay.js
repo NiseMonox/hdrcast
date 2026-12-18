@@ -178,16 +178,31 @@ function Watching({ w }) {
     </div>`;
 }
 
+/** The id of a virtual display in the host's list (docs/design.md §9.4). */
+const VIRTUAL = 254;
+
 /** The host's displays, while this viewer controls it: the one shared is marked, a click has the host share another
- *  (its capture starts again on it, a second or two). Hosts before 0.3.9 say nothing about their displays. */
+ *  (its capture starts again on it, a second or two). Hosts before 0.3.9 say nothing about their displays. A host of
+ *  0.3.16 or later may also make a virtual display just like this screen (§9.4): its chip is last, and says why not
+ *  when the host cannot. */
 function Displays({ w }) {
   const [problem, setProblem] = useState(null);
+  const [askedVirtual, setAskedVirtual] = useState(false);
   const d = w.displays;
-  if (!d || d.list.length < 2) return null;
+  if (!d) return null;
+  const vd = d.virtual || {};
+  const chips = d.list.filter((m) => m.id !== VIRTUAL);
+  // the virtual display the host made, or one it can make like this screen
+  const made = d.list.find((m) => m.id === VIRTUAL);
+  const like = vd.offered && vd.screen ? { id: VIRTUAL, ...vd.screen } : null;
+  if (made || like) chips.push({ ...(made || like), name: t('overlay.virtualDisplay'), virtual: true });
+  const why = vd.problem && (vd.wanted || askedVirtual) && d.shared !== VIRTUAL ? t('overlay.virtual.' + vd.problem, null, vd.problem) : null;
+  if (chips.length < 2 && !why) return null;
   const switching = d.pending != null;
   const pick = async (id) => {
     if (switching || id === d.shared) return;
     setProblem(null);
+    setAskedVirtual(id === VIRTUAL);
     try {
       await invoke('watch_set_display', { id });
     } catch (e) {
@@ -198,12 +213,13 @@ function Displays({ w }) {
   return html`<div class="ov-section">
     <div class="ov-label"><span>${t('overlay.display')}</span><span class="spacer"></span>
       <span class="ov-now">${switching ? t('overlay.switching') : t('overlay.displayNote')}</span></div>
-    <div class=${'ov-chips ' + (d.list.length === 3 || d.list.length > 4 ? 'three' : 'two')}>
-      ${d.list.map((m) => html`<button class=${'ov-chip' + (m.id === marked ? ' on' : '')} disabled=${switching && m.id !== marked}
-        title=${`${m.name} · ${m.width}×${m.height} · ${m.hz} Hz${m.hdr ? ' · HDR' : ''}`} onClick=${() => pick(m.id)}>
+    <div class=${'ov-chips ' + (chips.length === 3 || chips.length > 4 ? 'three' : 'two')}>
+      ${chips.map((m) => html`<button class=${'ov-chip' + (m.id === marked ? ' on' : '')} disabled=${switching && m.id !== marked}
+        title=${(m.virtual ? t('overlay.virtualTitle') + ' · ' : `${m.name} · `) + `${m.width}×${m.height} · ${m.hz} Hz${m.hdr ? ' · HDR' : ''}`}
+        onClick=${() => pick(m.id)}>
         <span class="name">${m.name}</span><small>${m.width}×${m.height}${m.hdr ? ' HDR' : ''}</small></button>`)}
     </div>
-    ${problem && html`<div class="ov-note warn">${problem}</div>`}
+    ${(problem || why) && html`<div class=${'ov-note' + (problem ? ' warn' : '')}>${problem || why}</div>`}
   </div>`;
 }
 

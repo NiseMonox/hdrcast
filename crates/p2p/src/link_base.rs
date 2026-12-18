@@ -12,7 +12,7 @@ use hdrcast_core::endpoint;
 use hdrcast_core::group::keys;
 use hdrcast_core::GroupKeys;
 
-use crate::peer_session::Outgoing;
+use crate::peer_session::{Outgoing, PeerSession};
 use crate::udp_channel::{mono_clock, PacketFilter, UdpChannel, DEFAULT_BUFFER_BYTES};
 use crate::util::{lock, Worker};
 use crate::{control_packet, echo_protocol, local_addresses, side_channel};
@@ -311,9 +311,23 @@ impl LinkCore {
         self.v6.as_ref().map_or(0, |c| c.bytes_out()) + self.v4.as_ref().map_or(0, |c| c.bytes_out())
     }
 
+    fn channel(&self, to: SocketAddr) -> Option<&UdpChannel> {
+        if to.is_ipv6() { self.v6.as_ref() } else { self.v4.as_ref() }
+    }
+
     pub fn send_wan(&self, datagram: &[u8], to: SocketAddr) -> bool {
-        let channel = if to.is_ipv6() { &self.v6 } else { &self.v4 };
-        channel.as_ref().is_some_and(|channel| channel.send(datagram, to))
+        self.channel(to).is_some_and(|channel| channel.send(datagram, to))
+    }
+
+    /// Only the timer sends PUNCH. A candidate of a family we don't have isn't a failed send.
+    pub fn send_tick(&self, session: &PeerSession, now_us: i64) {
+        for packet in session.tick(now_us) {
+            let Some(channel) = self.channel(packet.to) else { continue };
+            let sent = channel.send(&packet.data, packet.to);
+            if control_packet::type_of(&packet.data) == Some(control_packet::ControlType::Punch) {
+                session.note_punch_sent(sent);
+            }
+        }
     }
 
     pub fn send_all(&self, packets: &[Outgoing]) {
@@ -378,5 +392,28 @@ impl LinkCore {
         if let Some(ticker) = lock(&self.ticker).take() {
             ticker.join(Duration::from_millis(1000));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control_packet::PeerRole;
+    use crate::peer_session::{PunchStats, PUNCH_INTERVAL_US};
+
+    #[test]
+    fn punch_stats_count_socket_results_and_skip_unsupported_candidates() {
+        let keys = GroupKeys::new(&[7; 32]).unwrap();
+        let addresses = LinkAddresses { ipv4_bind: Some(Ipv4Addr::LOCALHOST), ..LinkAddresses::default() };
+        let core = LinkCore::new(&keys, &addresses, "test-punch").unwrap();
+        let session = PeerSession::new(&keys, &keys::new_id(), PeerRole::Host, 0).unwrap();
+        let receiver = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        session.add_remote_candidates(&[receiver.local_addr().unwrap().to_string(), "[::1]:12345".to_string()]);
+        core.send_tick(&session, 0);
+        assert_eq!(session.punch_stats(), PunchStats { sent: 1, ..PunchStats::default() });
+
+        core.dispose(|| {});
+        core.send_tick(&session, PUNCH_INTERVAL_US);
+        assert_eq!(session.punch_stats().to_string(), "PUNCH sent=1 received=0, PUNCH_ACK received=0, PUNCH send errors=1");
     }
 }

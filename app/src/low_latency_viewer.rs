@@ -17,7 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use hdrcast_capture::playback::SoundOutput;
-use hdrcast_media::low_latency::audio::{self, AudioJitter};
+use hdrcast_media::low_latency::audio::{self, AudioJitter, JitterStats};
 use hdrcast_media::low_latency::messages::{Answer, Counts, Outcome, Request};
 use hdrcast_media::low_latency::seal::{Direction, Opener, Sealer};
 use hdrcast_media::low_latency::video::{Assembler, Event};
@@ -33,6 +33,9 @@ pub type SendFn = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
 const AUD: [u8; 7] = [0, 0, 0, 1, 0x46, 0x01, 0x50];
 const TICK: Duration = Duration::from_millis(10);
 const REPORT_EVERY: Duration = Duration::from_millis(500);
+const SOUND_LOG_EVERY: Duration = Duration::from_secs(15);
+/// Mute and unmute over 3 ms of the samples already being played.
+const FADE_FRAMES: i32 = audio::RATE as i32 * 3 / 1000;
 /// Pictures that may wait for mpv; more means mpv has fallen behind, and the stream starts again at a keyframe.
 const PLAYER_QUEUE: usize = 3;
 
@@ -62,6 +65,7 @@ struct State {
     host_us: u32,
     encode_us: u32,
     report_at: Instant,
+    sound_mark: (Instant, JitterStats),
     bytes: u64,
     /// Bytes and pictures shown at the previous look, for the rates on the page (mpv's own frame rate means nothing
     /// here: the stream has no timestamps).
@@ -91,6 +95,7 @@ impl State {
             host_us: 0,
             encode_us: 0,
             report_at: Instant::now(),
+            sound_mark: (Instant::now(), JitterStats::default()),
             bytes: 0,
             rate_mark: None,
             mbps: 0.0,
@@ -141,33 +146,46 @@ impl LowLatencyLink {
 
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
+        self.session_ended();
         self.sound.lock().unwrap().take();
-        let mut s = self.state.lock().unwrap();
-        s.sid = None;
-        s.opener = None;
-        s.sealer = None;
     }
 
     /// A session in control mode connected, with its remote-control key: its datagrams are opened from now on.
     pub fn session(&self, sid: &str, control_key: &[u8; 32]) {
-        {
+        let previous = {
             let mut s = self.state.lock().unwrap();
-            if s.sid.as_deref() == Some(sid) {
+            if self.stopped.load(Ordering::SeqCst) || s.sid.as_deref() == Some(sid) {
                 return;
             }
+            let previous = self.finish_session(&mut s);
             let key = low_latency::session_key(control_key);
             let fresh = State { sid: Some(sid.to_string()), opener: Some(Opener::new(&key, Direction::ToViewer)), sealer: Some(Sealer::new(&key, Direction::ToHost)), ..State::new() };
             *s = fresh;
+            previous
+        };
+        if let Some(stats) = previous {
+            (self.log)(&sound_summary("session total", stats));
         }
         self.start_sound();
     }
 
     /// The session ended (it may join again): datagrams are dropped until the next one.
     pub fn session_ended(&self) {
-        let mut s = self.state.lock().unwrap();
-        s.sid = None;
+        let previous = self.finish_session(&mut self.state.lock().unwrap());
+        if let Some(stats) = previous {
+            (self.log)(&sound_summary("session total", stats));
+        }
+    }
+
+    /// Hold state before jitter, as on receipt. A restarted host can number its sound from zero again.
+    fn finish_session(&self, s: &mut State) -> Option<JitterStats> {
+        s.sid.take()?;
         s.opener = None;
         s.sealer = None;
+        let mut jitter = self.jitter.lock().unwrap();
+        let stats = jitter.stats();
+        jitter.reset();
+        Some(stats)
     }
 
     pub fn set_muted(&self, muted: bool) {
@@ -186,15 +204,14 @@ impl LowLatencyLink {
 
     fn start_sound(&self) {
         let mut sound = self.sound.lock().unwrap();
-        if sound.is_some() {
+        if self.stopped.load(Ordering::SeqCst) || sound.is_some() {
             return;
         }
         let (jitter, muted) = (self.jitter.clone(), self.muted.clone());
+        let mut gain = if muted.load(Ordering::Relaxed) { 0 } else { FADE_FRAMES };
         let pull = Box::new(move |out: &mut [i16]| {
             jitter.lock().unwrap().pull(out);
-            if muted.load(Ordering::Relaxed) {
-                out.fill(0);
-            }
+            apply_mute(out, muted.load(Ordering::Relaxed), &mut gain);
         });
         match SoundOutput::start(pull) {
             Ok(output) => *sound = Some(output),
@@ -341,6 +358,16 @@ impl LowLatencyLink {
                 counts: s.counts,
             };
             self.seal_and_send(&mut s, &report);
+            if s.sound_mark.0.elapsed() >= SOUND_LOG_EVERY {
+                let now = Instant::now();
+                let stats = self.jitter.lock().unwrap().stats();
+                let (at, before) = std::mem::replace(&mut s.sound_mark, (now, stats));
+                drop(s);
+                if let Some(delta) = sound_issues(before, stats) {
+                    let period = format!("last {:.0} s", now.duration_since(at).as_secs_f64());
+                    (self.log)(&sound_summary(&period, delta));
+                }
+            }
         }
     }
 
@@ -376,6 +403,41 @@ impl LowLatencyLink {
             "soundLost": sound.lost,
             "soundUnderruns": sound.underruns,
         })
+    }
+}
+
+/// Only noisy intervals are logged. A separate line at the end gives the whole session's counts.
+fn sound_issues(before: JitterStats, mut now: JitterStats) -> Option<JitterStats> {
+    now.packets = now.packets.saturating_sub(before.packets);
+    now.lost = now.lost.saturating_sub(before.lost);
+    now.late = now.late.saturating_sub(before.late);
+    now.reordered = now.reordered.saturating_sub(before.reordered);
+    now.trims = now.trims.saturating_sub(before.trims);
+    now.underruns = now.underruns.saturating_sub(before.underruns);
+    (now.lost != 0 || now.late != 0 || now.reordered != 0 || now.trims != 0 || now.underruns != 0).then_some(now)
+}
+
+fn sound_summary(period: &str, stats: JitterStats) -> String {
+    format!(
+        "[ll] audio {period}: packets={} lost={} late={} reordered={} trims={} underruns={}",
+        stats.packets, stats.lost, stats.late, stats.reordered, stats.trims, stats.underruns
+    )
+}
+
+/// The gain follows the same ramp in both channels and across device callbacks, even if reversed mid-fade.
+fn apply_mute(out: &mut [i16], muted: bool, gain: &mut i32) {
+    let target = if muted { 0 } else { FADE_FRAMES };
+    if *gain == target {
+        if muted {
+            out.fill(0);
+        }
+        return;
+    }
+    for frame in out.chunks_mut(audio::CHANNELS) {
+        *gain += (target - *gain).signum();
+        for sample in frame {
+            *sample = (i32::from(*sample) * *gain / FADE_FRAMES) as i16;
+        }
     }
 }
 
@@ -415,5 +477,58 @@ fn tick(link: Weak<LowLatencyLink>) {
             return;
         }
         link.on_tick();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mute_fades_both_channels_together_across_callbacks_and_can_reverse() {
+        let full = (FADE_FRAMES * 100) as i16;
+        let mut gain = FADE_FRAMES;
+        let mut frame = [full, -full];
+        apply_mute(&mut frame, true, &mut gain);
+        assert_eq!(frame, [full - 100, -full + 100]);
+        let mut part = [full, -full].repeat(10);
+        apply_mute(&mut part, true, &mut gain);
+        assert_eq!(part[18..], [full - 1100, -full + 1100]);
+        let mut reversed = [full, -full].repeat(12);
+        apply_mute(&mut reversed, false, &mut gain);
+        assert_eq!(reversed[..2], [full - 1000, -full + 1000]);
+        assert_eq!(reversed[20..], [full, -full, full, -full]);
+        let mut long = [i16::MIN, i16::MAX].repeat(FADE_FRAMES as usize + 1);
+        apply_mute(&mut long, true, &mut gain);
+        assert_eq!(long[long.len() - 4..], [0; 4]);
+    }
+
+    #[test]
+    fn sound_log_skips_clean_intervals_and_reports_only_new_issues() {
+        let before = JitterStats { packets: 100, lost: 3, ..JitterStats::default() };
+        let mut after = JitterStats { packets: 200, ..before };
+        assert_eq!(sound_issues(before, after), None);
+        after.reordered = 1;
+        let delta = sound_issues(before, after).unwrap();
+        assert_eq!(sound_summary("last 15 s", delta), "[ll] audio last 15 s: packets=100 lost=0 late=0 reordered=1 trims=0 underruns=0");
+    }
+
+    #[test]
+    fn ending_a_session_clears_sound_and_logs_the_total_once() {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let log = lines.clone();
+        let link = LowLatencyLink::start(Arc::new(|_| true), Arc::new(move |s| log.lock().unwrap().push(s.to_owned())), false);
+        // Seed the receiver without opening a sound device.
+        link.state.lock().unwrap().sid = Some("old".to_owned());
+        link.jitter.lock().unwrap().push(800, &[1; audio::PACKET_FRAMES * audio::CHANNELS]);
+        link.session_ended();
+        link.session_ended();
+        link.stop();
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("[ll] audio session total: packets=1 "));
+        let jitter = link.jitter.lock().unwrap();
+        assert_eq!(jitter.stats(), JitterStats::default());
+        assert_eq!(jitter.buffered_frames(), 0);
     }
 }

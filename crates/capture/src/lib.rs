@@ -42,6 +42,7 @@ pub mod resample;
 pub mod shader;
 pub mod stats;
 pub mod timer;
+pub mod virtual_display;
 
 #[cfg(windows)]
 mod win;

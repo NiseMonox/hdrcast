@@ -99,6 +99,9 @@ pub struct SenderSettings {
     /// HDR, cursor, sound).
     pub control_bitrate_mbps: i32,
     pub control_fps: i32,
+    /// A viewer in control may have a virtual display made just like its own screen, the main display while it
+    /// is shared (docs/design.md §9.4). Off until this computer's user allows it: it rearranges the displays.
+    pub virtual_display: bool,
 
     // ---- tools ----
     #[serde(deserialize_with = "null_as_default")]
@@ -179,6 +182,7 @@ impl SenderSettings {
             control_mode: true,
             control_bitrate_mbps: Self::DEFAULT_CONTROL_BITRATE_MBPS,
             control_fps: 60,
+            virtual_display: false,
 
             ffmpeg_path: String::new(),
             settings_version: Self::SETTINGS_VERSION,

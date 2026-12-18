@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use hdrcast_capture::{exit_codes, CaptureStats, EncoderEvent, FrameLayout, FrameRecord};
 use hdrcast_core::common::line_process::LineProcess;
 use hdrcast_core::common::process_job::ProcessJob;
-use hdrcast_media::low_latency::audio::AudioPacketizer;
+use hdrcast_media::low_latency::audio::{AudioPacketizer, CHANNELS, PACKET_FRAMES};
 use hdrcast_media::low_latency::messages::{Answer, Counts, Outcome, Request};
 use hdrcast_media::low_latency::seal::{Direction, Opener, Sealer};
 use hdrcast_media::low_latency::video::{Packetizer, Picture, DEFAULT_FEC_PERCENT};
@@ -125,6 +125,9 @@ struct Shared {
     /// The number the next picture gets: it goes on across restarts of the engine, so a viewer never sees the
     /// numbers go back.
     next_frame: AtomicU32,
+    /// Audio sequence numbers belong to the stream too. Only complete 5 ms blocks go in, so a new
+    /// engine continues the sequence without inheriting any of the previous engine's samples.
+    audio_packetizer: Mutex<AudioPacketizer>,
     stopping: AtomicBool,
 }
 
@@ -161,6 +164,7 @@ impl LowLatencyHost {
                 commands: Mutex::new(None),
                 keyframes: Mutex::new(Keyframes::default()),
                 next_frame: AtomicU32::new(0),
+                audio_packetizer: Mutex::new(AudioPacketizer::new()),
                 stopping: AtomicBool::new(false),
             }),
         }
@@ -614,26 +618,28 @@ impl Shared {
     }
 
     /// Reads the engine's sound (f32 stereo at 48 kHz) and sends it in 5 ms packets.
-    fn pump_audio(&self, gen: u64, mut pipe: File) {
-        let mut packetizer = AudioPacketizer::new();
-        let mut bytes = vec![0u8; 3840];
-        let mut carried = 0usize;
-        let mut samples: Vec<f32> = Vec::new();
+    fn pump_audio(&self, gen: u64, mut pipe: impl Read) {
+        let mut bytes = [0u8; PACKET_FRAMES * CHANNELS * 4];
+        let mut samples = [0f32; PACKET_FRAMES * CHANNELS];
         let mut datagram = Vec::new();
         while self.current(gen) {
-            let n = match pipe.read(&mut bytes[carried..]) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
-            };
-            let have = carried + n;
-            let whole = have - have % 4;
-            samples.clear();
-            samples.extend(bytes[..whole].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
-            bytes.copy_within(whole..have, 0);
-            carried = have - whole;
+            // Pipe reads can split even a single sample. Drop whole blocks while idle and any partial
+            // final block at EOF, so a later viewer always starts on the left channel of fresh audio.
             let viewers = self.viewers();
+            if pipe.read_exact(&mut bytes).is_err() {
+                break;
+            }
             if viewers.is_empty() {
                 continue;
+            }
+            for (sample, b) in samples.iter_mut().zip(bytes.chunks_exact(4)) {
+                *sample = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            }
+            // A reader from the previous engine may wake after the new one has started. Serialize
+            // the generation check and send, without holding either lock during a pipe read.
+            let mut packetizer = self.audio_packetizer.lock().unwrap();
+            if !self.current(gen) {
+                break;
             }
             packetizer.push(&samples, |packet| {
                 for viewer in &viewers {
@@ -644,5 +650,57 @@ impl Shared {
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Run a change between two reads of the engine's pipe.
+    struct Change<F>(Option<F>);
+
+    impl<F: FnOnce()> Read for Change<F> {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(change) = self.0.take() {
+                change();
+            }
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn audio_keeps_its_sequence_and_stereo_alignment_across_restarts() {
+        let (sent, received) = std::sync::mpsc::channel();
+        let host = LowLatencyHost::new(Arc::new(ProcessJob::new()), Arc::new(|_| {}), Arc::new(move |_, packets| {
+            for packet in packets {
+                sent.send(packet.to_vec()).unwrap();
+            }
+            packets.len()
+        }));
+        let key = [7; 32];
+        let shared = &host.shared;
+        shared.gate.lock().unwrap().user_stopped = false;
+        let idle = vec![0; PACKET_FRAMES * CHANNELS * 4];
+        let audio = [0.25f32.to_le_bytes(), (-0.5f32).to_le_bytes()].concat().repeat(PACKET_FRAMES);
+        let join = Change(Some(|| host.register("sid", "viewer", &key)));
+        let restart = Change(Some(|| shared.gate.lock().unwrap().generation += 1));
+        // A viewer arrives between L and R. The last read of the old engine completes after restart.
+        let pipe = (&idle[..4]).chain(join).chain(&idle[4..]).chain(&audio[..3]).chain(&audio[3..]).chain(restart).chain(idle.as_slice());
+        shared.pump_audio(0, pipe);
+        shared.pump_audio(1, audio.as_slice().chain(&idle[..17])); // truncated packet at EOF
+        shared.gate.lock().unwrap().generation += 1;
+        shared.pump_audio(2, audio.as_slice());
+
+        let mut opener = Opener::new(&low_latency::session_key(&key), Direction::ToViewer);
+        for expected in 0..3 {
+            let packet = received.try_recv().unwrap();
+            let (kind, message) = opener.open(&packet).unwrap();
+            assert_eq!(kind, AUDIO);
+            let (seq, samples) = low_latency::audio::parse(message).unwrap();
+            assert_eq!(seq, expected);
+            assert!(samples.chunks_exact(2).all(|frame| frame == [8192, -16384]));
+        }
+        assert!(received.try_recv().is_err());
     }
 }

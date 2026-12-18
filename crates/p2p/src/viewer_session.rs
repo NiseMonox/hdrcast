@@ -522,7 +522,7 @@ impl Inner {
             self.low_latency.store(false, Ordering::Release);
             return Ok(Attempt::Retry("Not live right now".to_string()));
         };
-        let record = entry.record;
+        let mut record = entry.record;
         {
             let mut state = lock(&self.state);
             state.host_name = record.name.clone();
@@ -601,12 +601,17 @@ impl Inner {
                     .map(|shared| device::session_control_key(&shared, &sid, exchange.public_key(), theirs));
                 lock(&self.state).control = key.map(|key| (sid.clone(), key));
             }
+            // An idle host can change ports between the live record and the answer. Include the new
+            // candidates in a late restart and in the diagnostics for this attempt.
+            for candidate in &answer.candidates {
+                if !record.candidates.contains(candidate) {
+                    record.candidates.push(candidate.clone());
+                }
+            }
             if punching_since.elapsed() > Duration::from_secs(5) {
                 // A late yes (the host asked its user, or started its stream first): the first punches are about
                 // to give up, so start over now that the host punches too.
-                let mut candidates = record.candidates.clone();
-                candidates.extend(answer.candidates.iter().cloned());
-                let _ = link.start_session(&sid, &candidates);
+                let _ = link.start_session(&sid, &record.candidates);
             } else {
                 link.add_host_candidates(&answer.candidates);
             }
@@ -648,14 +653,15 @@ impl Inner {
         lock(&self.state).ipv4_only_failure = ipv4_tried && record.open_ipv4 != Some(true);
         let why = p2p_diagnostics::explain(link.has_ipv6(), &mine, &record.candidates, record.open_ipv4);
         (self.log)(&format!(
-            "[p2p] could not reach {}: {why} ({}host offers {}{})",
+            "[p2p] could not reach {}: {why} ({}host offers {}{}; {})",
             record.name,
             if reason.is_empty() { String::new() } else { format!("{reason}; ") },
             record.candidates.join(", "),
             match record.open_ipv4 {
                 Some(open) => format!(", host IPv4 {} to every router", if open { "open" } else { "not open" }),
                 None => String::new(),
-            }
+            },
+            link.punch_stats()
         ));
         Ok(Attempt::Retry(why))
     }

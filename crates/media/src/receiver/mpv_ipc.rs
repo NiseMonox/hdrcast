@@ -152,8 +152,16 @@ pub mod observed {
     /// Remote control: whether the player's window has the keyboard (`true` / `false`; nothing where the window
     /// cannot say). A Mac's modifier keys held by themselves, and the clipboard, are read only while it has.
     pub const FOCUSED: &str = "focused";
+    /// A virtual display like the viewer's screen (docs/design.md §9.4): the size (pixels), refresh rate (Hz),
+    /// scale (1 = none, 2 on a Retina display) and names (GDI names on Windows, product names on a Mac) of the
+    /// display the player's window is on. Read from the raw message.
+    pub const DISPLAY_WIDTH: &str = "display-width";
+    pub const DISPLAY_HEIGHT: &str = "display-height";
+    pub const DISPLAY_FPS: &str = "display-fps";
+    pub const DISPLAY_SCALE: &str = "display-hidpi-scale";
+    pub const DISPLAY_NAMES: &str = "display-names";
 
-    pub const ALL: [(i64, &str); 15] = [
+    pub const ALL: [(i64, &str); 20] = [
         (1, DEMUXER_CACHE_DURATION),
         (2, PAUSED_FOR_CACHE),
         (3, FRAME_DROP_COUNT),
@@ -169,6 +177,11 @@ pub mod observed {
         (13, MOUSE_POS),
         (14, OSD_DIMENSIONS),
         (15, FOCUSED),
+        (16, DISPLAY_WIDTH),
+        (17, DISPLAY_HEIGHT),
+        (18, DISPLAY_FPS),
+        (19, DISPLAY_SCALE),
+        (20, DISPLAY_NAMES),
     ];
 
     /// One `observe_property` command line per entry of [`ALL`].

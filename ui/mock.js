@@ -30,12 +30,12 @@ const db = {
     sdrWhite: 80, encoder: 0, quality: 1, bitrateMbps: 40, gopSeconds: 1, bufferSeconds: 0.25, bFrames: true, lookahead: true, keyframeOnRequest: false,
     audio: true, audioDevice: 'default', audioCodec: 1, audioBitrateKbps: 192, audioExcludeApp: '', maxViewers: 4, uploadMbps: 0, endWhenViewersLeave: true,
     bitrateRequests: true, fixedPort: q.has('fixedport') ? 18652 : 0,
-    controlMode: true, controlBitrateMbps: 30, controlFps: 60, ffmpegPath: '', settingsVersion: 1,
+    controlMode: true, controlBitrateMbps: 30, controlFps: 60, virtualDisplay: q.has('virtual'), ffmpegPath: '', settingsVersion: 1,
   },
   receiver: {
     latencyMs: 1500, expectedBitrateMbps: 100, displayMode: 0, toneMapping: 'bt.2390', hwDec: 1, bufferSeconds: 1.5,
     fullscreen: false, fullscreenScreen: 0, frontend: 0, mpvPath: '', ffmpegPath: '', autoCatchUp: true, targetPeakNits: 0, lastHost: '', controlMode: q.has('control'),
-    overheadPercent: 0, bitrateLimits: {},
+    overheadPercent: 0, bitrateLimits: {}, virtualDisplay: true,
   },
   access: {
     rev: 0,
@@ -188,14 +188,17 @@ function status() {
     else control = w.want === true ? (wup - w.wantAt > 2 ? 'granted' : 'requested') : 'offered';
   }
   // the host's displays, told to the viewer in control
+  // (and, from a host that allows it, a virtual display like this screen, id 254)
+  const screen = { width: 3024, height: 1964, hz: 120, scale: 200, hdr: true };
   const displays = control === 'granted' ? {
     list: [
       { id: 0, name: 'AW3225QF', width: 3840, height: 2160, hz: 240, hdr: true },
       { id: 1, name: 'AW2523HF', width: 1920, height: 1080, hz: 360, hdr: false },
       { id: 4, name: 'Living Room TV', width: 1920, height: 1080, hz: 60, hdr: false },
-    ],
+    ].concat(w.display === 254 ? [{ id: 254, name: 'Virtual display', ...screen, virtual: true }] : []),
     shared: w.display ?? 0,
     pending: w.displayPending ?? null,
+    virtual: { offered: db.sender.virtualDisplay, problem: db.sender.virtualDisplay ? null : 'off', screen, wanted: !!db.receiver.virtualDisplay },
   } : null;
   const p = plan();
   const sentHdr = p.hdr && !q.has('nohdr');
@@ -226,6 +229,10 @@ function status() {
       } : null,
     },
     plan: p,
+    virtualDisplay: mac ? { supported: false } : {
+      supported: true, allowed: db.sender.virtualDisplay, driver: 'ready', version: '0.2.0', problem: null, busy: null,
+      active: null,
+    },
     watch: {
       active: w.active, hostId: w.hostId, hostName: w.hostName,
       hostDeviceCode: host?.deviceCode || '', hostOnDemand: !!host?.onDemand,

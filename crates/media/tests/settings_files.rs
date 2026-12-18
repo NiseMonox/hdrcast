@@ -129,6 +129,8 @@ fn a_sender_file_written_by_0_2_4_is_read_whole() {
         control_mode: true,
         control_bitrate_mbps: SenderSettings::DEFAULT_CONTROL_BITRATE_MBPS,
         control_fps: 60,
+        // and makes no virtual display for a viewer in control until this computer's user allows it
+        virtual_display: false,
         ffmpeg_path: r"D:\HdrCast-0.2.4\tools\ffmpeg.exe".to_string(),
         settings_version: SenderSettings::SETTINGS_VERSION,
     };
@@ -207,6 +209,8 @@ fn a_receiver_file_written_by_0_2_4_is_read_whole() {
         // and one from before 0.3.10 asks for the resend headroom by the delay, and no host for a lower bitrate
         overhead_percent: 0,
         bitrate_limits: Default::default(),
+        // and, in control mode, has a host that can make one share a virtual display like its screen
+        virtual_display: true,
     };
     assert_eq!(ReceiverSettings::load(&path), expected);
 }
@@ -221,7 +225,12 @@ fn the_field_names_and_their_order_are_the_data_member_names() {
     let (keyframes, version) = ("keyframeOnRequest".to_string(), "settingsVersion".to_string());
     let (end, requests) = ("endWhenViewersLeave".to_string(), "bitrateRequests".to_string());
     let fixed_port = "fixedPort".to_string();
-    let control = ["controlMode".to_string(), "controlBitrateMbps".to_string(), "controlFps".to_string()];
+    let control = [
+        "controlMode".to_string(),
+        "controlBitrateMbps".to_string(),
+        "controlFps".to_string(),
+        "virtualDisplay".to_string(),
+    ];
     let after = expected.iter().position(|k| *k == "lookahead").unwrap() + 1;
     expected.insert(after, &keyframes);
     let after = expected.iter().position(|k| *k == "uploadMbps").unwrap() + 1;
@@ -265,20 +274,22 @@ fn the_field_names_and_their_order_are_the_data_member_names() {
             "controlMode",
             "controlBitrateMbps",
             "controlFps",
+            "virtualDisplay",
             "ffmpegPath",
             "settingsVersion",
         ]
     );
     let receiver = serde_json::to_value(ReceiverSettings::default()).unwrap();
-    // 0.2.4's members in its order, then 0.3.7's choice of control mode and 0.3.10's resend headroom and bitrate
-    // limits
+    // 0.2.4's members in its order, then 0.3.7's choice of control mode, 0.3.10's resend headroom and bitrate
+    // limits, and 0.3.16's virtual display
     let csharp_receiver = serde_json::from_str::<Value>(RECEIVER_0_2_4).unwrap();
     let mut expected = keys(&csharp_receiver);
     let (control_mode, overhead) = ("controlMode".to_string(), "overheadPercent".to_string());
-    let limits = "bitrateLimits".to_string();
+    let (limits, virtual_display) = ("bitrateLimits".to_string(), "virtualDisplay".to_string());
     expected.push(&control_mode);
     expected.push(&overhead);
     expected.push(&limits);
+    expected.push(&virtual_display);
     assert_eq!(keys(&receiver), expected);
     assert_eq!(
         keys(&receiver),
@@ -300,6 +311,7 @@ fn the_field_names_and_their_order_are_the_data_member_names() {
             "controlMode",
             "overheadPercent",
             "bitrateLimits",
+            "virtualDisplay",
         ]
     );
 }
@@ -333,7 +345,7 @@ fn enums_are_written_as_their_numbers() {
             "cursor": true, "sdrWhite": 80.0, "encoder": 0, "quality": 1, "bitrateMbps": 40, "gopSeconds": 1.0,
             "bufferSeconds": 0.25, "bFrames": true, "lookahead": true, "keyframeOnRequest": false, "audio": true, "audioDevice": "default",
             "audioCodec": 1, "audioBitrateKbps": 192, "audioExcludeApp": "", "maxViewers": 4, "uploadMbps": 0,
-            "endWhenViewersLeave": true, "bitrateRequests": true, "fixedPort": 0, "controlMode": true, "controlBitrateMbps": 30, "controlFps": 60, "ffmpegPath": "",
+            "endWhenViewersLeave": true, "bitrateRequests": true, "fixedPort": 0, "controlMode": true, "controlBitrateMbps": 30, "controlFps": 60, "virtualDisplay": false, "ffmpegPath": "",
             "settingsVersion": 1
         })
     );
@@ -359,7 +371,7 @@ fn enums_are_written_as_their_numbers() {
             "latencyMs": 1500, "expectedBitrateMbps": 100, "displayMode": 0, "toneMapping": "bt.2390", "hwDec": 1,
             "bufferSeconds": 1.5, "fullscreen": false, "fullscreenScreen": 0, "frontend": 0, "mpvPath": "",
             "ffmpegPath": "", "autoCatchUp": true, "targetPeakNits": 0, "lastHost": "", "controlMode": false,
-            "overheadPercent": 0, "bitrateLimits": {}
+            "overheadPercent": 0, "bitrateLimits": {}, "virtualDisplay": true
         })
     );
 }

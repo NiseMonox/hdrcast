@@ -72,7 +72,8 @@ pub(crate) fn query_active_monitors() -> HashMap<String, MonitorEntry> {
     map
 }
 
-fn query_paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
+/// The active display paths (None when Windows does not say).
+pub(crate) fn query_paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
     // The display set can change between the size query and the data query; retry a few times.
     for _ in 0..5 {
         let (mut path_count, mut mode_count) = (0u32, 0u32);

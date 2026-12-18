@@ -28,6 +28,7 @@ mod share;
 mod state;
 mod status;
 mod tray;
+mod virtual_display;
 mod watch;
 mod window;
 
@@ -122,7 +123,11 @@ fn run_app(startup_invite: Option<String>, background: bool, instance: instance:
             live::restart(&state);
             // available to the group from the start, when the rules say so (it takes a moment: not on this thread)
             let starting = state.clone();
-            std::thread::Builder::new().name("share-autostart".into()).spawn(move || share::autostart(&starting))?;
+            std::thread::Builder::new().name("share-autostart".into()).spawn(move || {
+                // a virtual display a crashed run left on goes first (docs/design.md §9.4)
+                virtual_display::clean_up_after_crash(&*starting.logger());
+                share::autostart(&starting)
+            })?;
 
             // The page redraws from one snapshot; log lines go over in batches.
             std::thread::Builder::new().name("status".into()).spawn(move || {

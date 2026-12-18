@@ -153,6 +153,8 @@ pub fn start(app: &Arc<AppState>, host_id: &str) -> Result<(), Vec<String>> {
                 Arc::new(move |payload| sender.upgrade().is_some_and(|s| s.viewer.send_side(payload))),
                 app.logger(),
                 Some(app.clipboard_sync.clone()),
+                // in control mode, a virtual display like this screen (§9.4)
+                settings.control_mode && settings.virtual_display,
             ))
         };
         let sender = weak.clone();
@@ -456,6 +458,10 @@ pub fn player_pid(app: &AppState) -> Option<u32> {
 /// Runs with every status tick: the network report in the log.
 pub fn housekeeping(app: &AppState) {
     let Some(session) = current(app) else { return };
+    // the screen the player is on, measured once it stays put (a virtual display like it, §9.4)
+    if let Some(control) = &session.control {
+        control.refresh_screen();
+    }
     let Some(stats) = session.viewer.srt_stats() else { return };
     session.keyframes.set_rtt(Duration::from_secs_f64(stats.rtt_ms.max(0.0) / 1000.0));
     let line = session.net_report.lock().unwrap().line(&stats);
@@ -497,6 +503,14 @@ pub fn host_id(app: &AppState) -> Option<String> {
 pub fn set_bitrate_limit(app: &AppState, kbps: u32) {
     if let Some(session) = current(app) {
         session.bitrate.want(kbps);
+    }
+}
+
+/// The receiver settings changed: the virtual display's switch applies to the session there is (§9.4).
+pub fn receiver_changed(app: &AppState, settings: &ReceiverSettings) {
+    let Some(session) = current(app) else { return };
+    if let Some(control) = &session.control {
+        control.set_virtual_wanted(session.settings.control_mode && settings.virtual_display);
     }
 }
 

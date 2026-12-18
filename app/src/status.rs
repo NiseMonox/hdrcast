@@ -13,7 +13,9 @@ pub fn snapshot(app: &AppState) -> Value {
     let candidates = state::device_candidates(app, &inner.access);
     json!({
         "share": share,
-        "plan": state::plan_view(&inner.sender, &inner.outputs),
+        "plan": state::plan_view(&inner),
+        // the virtual display a viewer in control may have made (§9.4), for the Share page
+        "virtualDisplay": app.virtual_displays.status(share::virtual_allowed(&inner.sender)),
         "watch": watch,
         "live": live,
         "probe": probe,

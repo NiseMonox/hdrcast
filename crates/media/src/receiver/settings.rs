@@ -132,6 +132,9 @@ pub struct ReceiverSettings {
     /// A host not listed is asked for nothing: its stream runs at its own setting.
     #[serde(deserialize_with = "null_as_default")]
     pub bitrate_limits: BTreeMap<String, u32>,
+    /// In control mode, have a host that can make one share a virtual display just like this computer's screen,
+    /// and show it full screen (docs/design.md §9.4).
+    pub virtual_display: bool,
 }
 
 impl Default for ReceiverSettings {
@@ -154,6 +157,7 @@ impl Default for ReceiverSettings {
             control_mode: false,
             overhead_percent: 0,
             bitrate_limits: BTreeMap::new(),
+            virtual_display: true,
         }
     }
 }

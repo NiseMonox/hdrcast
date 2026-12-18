@@ -97,6 +97,8 @@ export async function boot() {
     const { latencyMs, hwDec, bufferSeconds, overheadPercent, bitrateLimits } = receiver;
     setState({ settings: { ...state.settings, receiver: { ...state.settings.receiver, latencyMs, hwDec, bufferSeconds, overheadPercent, bitrateLimits } } });
   });
+  // a virtual display came or went (docs/design.md §9.4): the displays as they are now
+  listen('outputs', (outputs) => setState({ outputs }));
   // a viewer who controls this computer had another display shared: the Share page shows it, and keeps it
   listen('sender', (sender) => {
     const { outputIndex, outputDeviceName, outputFriendlyName } = sender;

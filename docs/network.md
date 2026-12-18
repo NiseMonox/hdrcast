@@ -59,6 +59,11 @@ path ⇄ ViewerLink ⇄ mpv (127.0.0.1).
   viewer's panel says "The stream ended - waiting for … to go live again" (or "… ended the session - asking again" when
   the computer was only online).
 
+- **Trouble joining again (0.3.15).** The sharer checks the public IPv4 mapping about every 30 seconds and
+  publishes any change. After two unanswered attempts within 90 seconds, it tries a fresh UDP port once nobody
+  is watching, connecting or waiting for approval. A fixed port or a working UPnP forward stays in place.
+  Leave the viewer running for its automatic retry. A router can still block the new port (see below).
+
 ### 1.1 Who needs what
 
 | | Sharer | Viewer |
@@ -123,7 +128,8 @@ breaks), and they call the sharer "the host".
 | Sharer's log: `left (could not connect: no candidate answered; …)` | Not a single packet from the other side arrived. After the semicolon comes the likely reason: if this side's IPv4 is open, something on their side takes the UDP; if not, open it first as the message says. With a fixed port it says `nothing of theirs arrived on UDP …`: check the forward in the router (does it still point at this computer's LAN address?) before blaming their side |
 | The host's PC has no IPv6 internet connection… | The sharer has no IPv6: they turn it on as in §2 |
 | Neither side has IPv6… | Neither side has IPv6, and IPv4 did not get through either: at least one side needs IPv6 |
-| Panel on the sharer's **Share** page: `no public IPv4 found`; log: `public IPv4 check: no answer…` | The signaling server's UDP 18651 does not answer: open it in the Tencent Cloud security group (§6). The sharer tries again every minute and the viewer before every join, so nobody has to restart once it is open |
+| `PUNCH sent=… received=…, PUNCH_ACK received=…` in the log | Probes accepted by the local socket, authenticated probes received, and authenticated replies received. If both computers send many probes and receive none, check the port mappings. The sharer's log says `changed UDP port` after an automatic switch |
+| Panel on the sharer's **Share** page: `no public IPv4 found`, log shows `public IPv4 check: no answer…` | The signaling server's UDP 18651 does not answer. Check the Tencent Cloud security group (§6). The sharer tries again every minute and the viewer before every join |
 | Both sides have IPv6 but the path is blocked… | Both sides have IPv6, but the packets do not get through: most likely a VPN (turn it off), or a strict router setting such as "IPv6 firewall: block all incoming" (set it back to default / standard) |
 | WAITING: Waiting for … to let you in… | The sharer has to let this computer in first (their rule for it is **Ask Me**, and they see the request with this computer's device code), or their computer is still starting to capture |
 | … did not let you in | The sharer clicked **Deny**, set this computer to **Never**, or disconnected it less than a minute ago. HdrCast stops trying: ask them |
