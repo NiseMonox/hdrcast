@@ -333,13 +333,14 @@ impl Session {
         let ffmpeg = receiver_ffmpeg(s);
         let endpoint = mpv_command::default_ipc_endpoint(std::process::id());
         if let (true, Some(fast)) = (self.viewer.low_latency(), &self.low_latency) {
-            let plan = match mpv_command::build_low_latency(s, &endpoint, &mpv, app.platform) {
+            let mut plan = match mpv_command::build_low_latency(s, &endpoint, &mpv, app.platform) {
                 Ok(plan) => plan,
                 Err(e) => {
                     app.log(&format!("[app] cannot build the mpv command: {e}"));
                     return;
                 }
             };
+            hide_menu_bar(app, &mut plan);
             app.log("[app] control mode: HdrCast hands mpv each picture the moment it is complete (no buffer, no SRT)");
             self.player_low_latency.store(true, Ordering::SeqCst);
             self.runner.set_stdin_feed(Some(fast.feed()));
@@ -361,6 +362,7 @@ impl Session {
         if app.watch.muted.load(Ordering::SeqCst) {
             mpv_runner::set_option(&mut plan, "mute", "yes");
         }
+        hide_menu_bar(app, &mut plan);
         app.log(if plan.uses_ffmpeg_pipe() {
             "[app] ffmpeg receives the stream and HdrCast passes it on to mpv: pictures damaged on the way are held back"
         } else if s.frontend == ReceiverFrontend::MpvDirect {
@@ -377,6 +379,22 @@ impl Session {
         self.runner.start(s.clone(), plan);
     }
 }
+
+/// macOS: the player's full screen hides the menu bar and the Dock, which mpv's own full screen lets slide in at the
+/// top and bottom edges of the screen, over the host's title bars and taskbar under remote control (`mpv_plugin.rs`).
+#[cfg(target_os = "macos")]
+fn hide_menu_bar(app: &AppState, plan: &mut mpv_command::MpvLaunchPlan) {
+    match crate::mpv_plugin::file() {
+        Ok(plugin) => mpv_runner::set_option(plan, "script", &plugin.to_string_lossy()),
+        Err(e) => app.log(&format!(
+            "[app] the plugin that keeps the menu bar and the Dock out of the full-screen player could not be written: \
+             they slide in at the screen's edges ({e})"
+        )),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn hide_menu_bar(_: &AppState, _: &mut mpv_command::MpvLaunchPlan) {}
 
 pub fn stop(app: &AppState) {
     if end(app, true) {

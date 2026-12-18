@@ -19,6 +19,8 @@ mod logs;
 mod low_latency_host;
 mod low_latency_viewer;
 mod mpv_ipc;
+#[cfg(target_os = "macos")]
+mod mpv_plugin;
 mod mpv_runner;
 mod net_report;
 mod overlay;
