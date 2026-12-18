@@ -384,13 +384,13 @@ remux 子进程的 `inputbw=5465531`，观众走 `ffmpeg -f data` → 守卫 →
 Windows 这边当主播，观众是 Mac（Mac 那边的步骤见 macos-checklist 第 21 步），两边都要 0.3.14。
 
 - [ ] Mac 上每按一次 `Caps Lock`，主播的 `Caps Lock` 跟着切一次（屏幕上的大写指示 / 输入法的"A"），记事本里打出的字母大小写跟着变。
-- [ ] 打开"控制以管理员身份运行的程序"（服务是 0.3.18 起设置的）后，前台是管理员窗口（管理员身份的记事本、这台电脑上的 Claude 桌面版）时按
+- [ ] 打开"控制以管理员身份运行的程序"（服务是 0.4.1 起设置的；0.3.18 时是 0.3.18 起）后，前台是管理员窗口（管理员身份的记事本、这台电脑上的 Claude 桌面版）时按
       `Caps Lock`：主播的照样切换，管理员窗口里打出的字母大小写跟着变（0.3.18）。
-- [ ] 服务是 0.3.17 及以前设置的：设置页显示"这个服务来自旧版 HdrCast：除了 Caps Lock……"和"重新设置"按钮。前台是管理员窗口时按 `Caps Lock`：
+- [ ] 服务是更早设置的（0.4.1 起：0.3.18 及以前；0.3.18 时：0.3.17 及以前）：设置页显示"这个服务来自旧版 HdrCast：除了 Caps Lock……"和"重新设置"按钮。前台是管理员窗口时按 `Caps Lock`：
       主播的不切换，日志有一句
       `[control] the viewer's Caps Lock does not reach a window of a program run as administrator: the HdrCast input service is from an older HdrCast and cannot press it (set it up again in Settings)`；
       其它键照常，换回普通窗口再按照常切换。点"重新设置"（Windows 权限确认）：设置页回到"已打开"，`C:\ProgramData\HdrCast\input-helper.log`
-      里输入进程开始监听那行末尾是 `(HdrCastInput revision 2)`，之后管理员窗口里也能切换。
+      里输入进程开始监听那行末尾是 `(HdrCastInput revision 3)`（0.3.18 设置的是 `revision 2`，0.4.1 起也算旧的），之后管理员窗口里也能切换。
 - [ ] 快速打字中途按 `Caps Lock`（`ab` 然后 Caps 然后 `cd`）：`ab` 是原来的大小写，`cd` 是切换后的，顺序不乱。
 - [ ] 主播是 0.3.13：Mac 按 `Caps Lock` 没反应（和以前一样），别的键照常。
 
@@ -446,6 +446,18 @@ Windows 这边当主播，观众是 Mac（Mac 那边的步骤见 macos-checklist
 - [ ] **观众知道要等多久**：被断开的观众（0.3.17）约 5 s 后自己再连一次，被拒，状态写 `<主播> disconnected you a moment ago: you can connect again in N s`，
       之后不再自动重试；主播日志 `[app] <观众> was disconnected a moment ago: refused, N s to go`。一分钟后手动连接：按规则连上（或弹出请求）。
 - [ ] **旧观众**（0.3.16）：照旧写 `<主播> did not let you in`。
+
+## 27. Mac 观众的 Shift+Caps Lock 和 Win+空格（0.4.1，design §9 "带着修饰键按"、"`Control+Space`"）
+
+Windows 这边当主播，观众是 Mac（Mac 那边的步骤见 macos-checklist 第 23 步），两边都要 0.4.1。这台电脑的输入法里有微软日语输入法，
+日语的"硬件键盘布局"是英语键盘（101/102 键：`HKLM\SYSTEM\CurrentControlSet\Services\i8042prt\Parameters` 的 `LayerDriver JPN` 是 `kbd101.dll`）。
+
+- [ ] 当前是日语输入法：Mac 上 `Shift+Caps Lock`：输入法在あ和 A 之间切（和这台电脑自己的键盘按 `Shift+Caps Lock` 一样），大写锁定不变；单按 `Caps Lock`：大写锁定开关。
+- [ ] 当前是英语 / 中文输入法：`Shift+Caps Lock` 只开关大写锁定；单独点 `Shift` 照常切中英文，`Shift+Caps Lock` 里的 Shift 不切。
+- [ ] Mac 上 `Control+空格`：这台电脑的输入法切换（Win+空格的切换提示），连按往下切，松开停住；不打开开始菜单。
+- [ ] 输入服务是 0.4.1 起设置的（`input-helper.log` 里 `(HdrCastInput revision 3)`）：前台是管理员窗口时上面两项一样。
+      0.3.18 设置的（`revision 2`）：设置页显示"重新设置"，管理员窗口里 `Caps Lock` 没反应、日志有 Caps Lock 的那句旧服务提示；普通窗口照常。
+- [ ] 主播是 0.3.18、观众是 0.4.1：`Shift+Caps Lock` 只开关大写锁定（和以前一样），别的照常。
 
 ## 单机回环（不碰真实群组、路由器和朋友）
 

@@ -191,7 +191,9 @@ you cannot connect again for a minute; from 0.3.17 on the sharer confirms first,
   Parsec's *Swap Command and Ctrl*; `Option` is `Alt` (0.3.9 on both sides; an older sharer takes `Command` as the Windows
   key). From 0.3.12 on both sides, `Command`, `Option` and `Control` also work pressed or held on their own (`Control`
   opens the Start menu, `Option` held over `Tab` keeps the window switcher open). Shortcuts macOS keeps for itself
-  (`Command + Tab`, `Command + Space`, `Control + arrows`) do not reach the sharer.
+  (`Command + Tab`, `Command + Space`, `Control + arrows`) do not reach the sharer. `Control + Space` does from 0.4.1 (on
+  the Mac): it is the Windows key + `Space` that switches a Windows sharer's input method. macOS's own *Select the
+  previous input source* is off while the player has the keyboard in control mode, and on again as soon as it has not.
 - **`Shift` on its own** (0.3.13 on the viewer, 0.3.12 on the sharer): a tap of `Shift` by itself, from a Mac or a PC,
   reaches the sharer, so an input method there switches between Chinese and English as usual. `Shift` pressed together
   with anything else (a key, a click, `Ctrl`, `Alt`) is not sent by itself: `Ctrl + Shift` and `Alt + Shift` alone do not
@@ -200,6 +202,9 @@ you cannot connect again for a minute; from 0.3.17 on the sharer confirms first,
   `Caps Lock` once, which then does whatever it does there. The two are not kept in step: letters come out as the
   sharer's `Caps Lock` says. With *Use Caps Lock to switch to and from ABC* on, a short press only switches the Mac's own
   input source and is not sent. A PC viewer's `Caps Lock` stays on the PC (its letters already arrive in the case typed).
+  From 0.4.1 on both sides the press comes with the modifiers held on the Mac, `Shift` included, and the sharer's keyboard
+  layout gives it the meaning it has there: with Japanese input and an English keyboard, `Shift + Caps Lock` is 英数
+  (switching between Japanese and English), `Command + Caps Lock` ひらがな and `Option + Caps Lock` カタカナ.
 - **Copy on one computer, paste on the other** (0.3.12 on both sides): while you control a computer, text and pictures
   copied on either one can be pasted on the other (up to 16 MB; files are not carried). What you copy in other programs on
   your own computer is sent when you go back to the player window; what the sharer had copied before you took control is
@@ -211,8 +216,8 @@ you cannot connect again for a minute; from 0.3.17 on the sharer confirms first,
 - A sharing Mac needs HdrCast allowed under System Settings → Privacy & Security → Accessibility. On Windows, windows of
   programs that run as administrator ignore the injected input; switch on **Settings → Control programs that run as
   administrator** on the sharing PC (Windows asks for permission once, see the [FAQ](docs/faq.md)). A Mac's `Caps Lock`
-  reaches them from 0.3.18 on, once that service has been set up by 0.3.18 or later: an older one gets everything else,
-  and Settings offers to set it up again.
+  reaches them once that service has been set up by 0.4.1 or later: an older one gets everything else, and Settings
+  offers to set it up again.
 - A sharer on 0.2.4 offers no remote control; a sharer on 0.3.0 has no device codes and no Online, and uses its own
   *Off / Ask Me / Allow* setting.
 

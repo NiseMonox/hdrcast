@@ -35,6 +35,12 @@ const SWAPS_COMMAND_AND_CONTROL: bool = !cfg!(target_os = "macos");
 /// once) is kept from that by a tap of Ctrl while it is still down, as AutoHotkey does. A Mac's modifiers do nothing
 /// on their own.
 const MASKS_LONE_MODIFIERS: bool = !cfg!(target_os = "macos");
+/// A press of the viewer's Caps Lock comes with the modifiers held on its keyboard, Shift too (0.4.1), and they are held
+/// around it as around any other key: Windows' keyboard layout gives the key in that place its meaning with them
+/// (Japanese input with an English keyboard: Shift+Caps Lock is 英数, Ctrl+ ひらがな, Alt+ カタカナ). A Mac presses no
+/// Caps Lock for a program, and a Shift held there around nothing would be one pressed by itself (an input method's
+/// switch between languages).
+const HOLDS_MODIFIERS_FOR_CAPS_LOCK: bool = !cfg!(target_os = "macos");
 /// Nothing heard from the viewer for this long: let go of everything it was holding down.
 const RELEASE_AFTER_US: i64 = 1_500_000;
 
@@ -216,7 +222,7 @@ impl HostControl {
             self.input_events += 1;
             let mods = self.host_mods(event.mods);
             if event.code == CAPS_LOCK_CODE && matches!(event.kind, EventKind::KeyDown | EventKind::KeyUp) {
-                self.caps_lock_key(event.kind == EventKind::KeyDown);
+                self.caps_lock_press(event.kind == EventKind::KeyDown, mods);
                 continue;
             }
             if let (EventKind::KeyDown | EventKind::KeyUp, Some(bit)) = (event.kind, Mods::of_key_code(event.code)) {
@@ -334,8 +340,23 @@ impl HostControl {
         }
     }
 
-    /// The viewer's Caps Lock went down or up: this computer's does what a press of it does here. Nothing keeps the
-    /// two the same (the viewer only says it was pressed).
+    /// The viewer's Caps Lock went down or up with `mods` held on its keyboard (as this computer's keys): held here
+    /// around it too ([`HOLDS_MODIFIERS_FOR_CAPS_LOCK`]), as for any other key.
+    fn caps_lock_press(&mut self, down: bool, mods: u8) {
+        if down == self.caps_down {
+            return;
+        }
+        if down && HOLDS_MODIFIERS_FOR_CAPS_LOCK {
+            self.sync_mods(mods);
+        }
+        self.caps_lock_key(down);
+        if !down && HOLDS_MODIFIERS_FOR_CAPS_LOCK {
+            self.release_mods_if_idle();
+        }
+    }
+
+    /// This computer's key in Caps Lock's place goes down or up, as the viewer's did: it does what it does here
+    /// ([`Injector::caps_lock`]). Nothing keeps the two Caps Locks the same (the viewer only says it was pressed).
     fn caps_lock_key(&mut self, down: bool) {
         if down == self.caps_down {
             return;
@@ -968,9 +989,23 @@ mod tests {
     /// The system's reading of a Mac's Caps Lock and modifier keys, as the viewer app passes it on: Caps Lock first.
     fn caps(viewer: &mut ViewerControl, host: &mut HostControl, now: &mut i64, on: Option<bool>, held: Option<u8>) {
         *now += 1_000;
-        viewer.caps_lock(on);
+        viewer.caps_lock(on, held.is_some_and(|held| held & Mods::SHIFT != 0));
         viewer.modifiers(held, *now);
         exchange(viewer, host, now, 2);
+    }
+
+    /// What the host does for one press of Caps Lock with `held` (as its keys) already down: Windows holds them around
+    /// it, and lets go of those it pressed for it.
+    fn caps_press_with(held: u8, pressed: &[u8]) -> Vec<String> {
+        let mut out = Vec::new();
+        if HOLDS_MODIFIERS_FOR_CAPS_LOCK {
+            out.extend(pressed.iter().map(|bit| format!("mod{bit} down")));
+        }
+        out.extend(["CapsLock down".to_string(), "CapsLock up".to_string()]);
+        if HOLDS_MODIFIERS_FOR_CAPS_LOCK {
+            out.extend(pressed.iter().filter(|bit| held & **bit == 0).map(|bit| format!("mod{bit} up")));
+        }
+        out
     }
 
     #[test]
@@ -1033,7 +1068,19 @@ mod tests {
         caps(&mut viewer, &mut host, &mut now, Some(true), Some(Mods::SHIFT));
         caps(&mut viewer, &mut host, &mut now, Some(true), Some(0));
         let_go(&mut viewer, &mut host, &mut now);
-        assert_eq!(rec.take(), ["CapsLock down", "CapsLock up"]);
+        // Shift is held around the press (Japanese input with an English keyboard: 英数), and is no Shift by itself
+        assert_eq!(rec.take(), caps_press_with(0, &[Mods::SHIFT]));
+        assert_eq!(viewer.shift_taps(), 0);
+
+        // Shift seen down for the first time in the same reading as the switch: still no Shift by itself; then a press
+        // without it
+        caps(&mut viewer, &mut host, &mut now, Some(false), Some(Mods::SHIFT));
+        caps(&mut viewer, &mut host, &mut now, Some(false), Some(0));
+        caps(&mut viewer, &mut host, &mut now, Some(true), Some(0));
+        let_go(&mut viewer, &mut host, &mut now);
+        let mut both = caps_press_with(0, &[Mods::SHIFT]);
+        both.extend(caps_press_with(0, &[]));
+        assert_eq!(rec.take(), both);
         assert_eq!(viewer.shift_taps(), 0);
 
         // Shift tapped by itself, then Caps Lock before the tap went out
@@ -1043,6 +1090,23 @@ mod tests {
         let_go(&mut viewer, &mut host, &mut now);
         assert_eq!(rec.take(), ["mod1 down", "mod1 up", "CapsLock down", "CapsLock up"]);
         assert_eq!(viewer.shift_taps(), 1);
+    }
+
+    #[test]
+    fn caps_lock_with_shift_and_command_held_goes_with_both_and_command_stays_held() {
+        let (mut viewer, mut host, rec, mut now) = keyboard_pair(true);
+        let (command, _) = command_and_control();
+        caps(&mut viewer, &mut host, &mut now, Some(false), Some(0));
+        caps(&mut viewer, &mut host, &mut now, Some(false), Some(Mods::META));
+        assert_eq!(rec.take(), [format!("mod{command} down")]);
+        // Command+Shift+Caps Lock (Japanese input with an English keyboard: Ctrl+Shift+Caps Lock, カナ): Shift goes
+        // down and up around the press, Command stays held for as long as it is held on the Mac
+        caps(&mut viewer, &mut host, &mut now, Some(true), Some(Mods::META | Mods::SHIFT));
+        caps(&mut viewer, &mut host, &mut now, Some(true), Some(Mods::META));
+        assert_eq!(rec.take(), caps_press_with(command, &[Mods::SHIFT]));
+        let_go(&mut viewer, &mut host, &mut now);
+        assert_eq!(rec.take(), [format!("mod{command} up")]);
+        assert_eq!(viewer.shift_taps(), 0);
     }
 
     #[test]

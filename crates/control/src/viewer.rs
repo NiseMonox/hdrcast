@@ -297,14 +297,18 @@ impl ViewerControl {
     }
 
     /// Whether the keyboard's Caps Lock is on (`Some`) as the system has it now, while the player has the keyboard;
-    /// `None` while another window has it. Call before [`ViewerControl::modifiers`], with the same reading.
+    /// `None` while another window has it; `shift`: the same reading has Shift held. Call before
+    /// [`ViewerControl::modifiers`], with the same reading.
     ///
     /// mpv never reports Caps Lock. A Mac's switches on and off with each press, so a change while the player has the
-    /// keyboard is one press, and the host gets a press of its own (0.3.14): its Caps Lock does whatever it does there
-    /// (an input method may switch language on it). The two are not kept the same, and a change made elsewhere (the
-    /// state the player finds when it gets the keyboard) is no press. A PC's is left alone: Windows hands mpv the
-    /// characters with it applied already, and the host's own would apply it a second time.
-    pub fn caps_lock(&mut self, on: Option<bool>) {
+    /// keyboard is one press, and the host gets a press of its own (0.3.14): the key in Caps Lock's place does there
+    /// whatever it does with the modifiers held (an input method may switch language on it). The press comes with the
+    /// modifiers the host holds already and, from 0.4.1, with Shift when it is held, which the host holds for nothing
+    /// else: Japanese input with an English keyboard makes Shift+Caps Lock its 英数 key, which switches between
+    /// Japanese and English. The two Caps Locks are not kept the same, and a change made elsewhere (the state the player
+    /// finds when it gets the keyboard) is no press. A PC's is left alone: Windows hands mpv the characters with it
+    /// applied already, and the host's own would apply it a second time.
+    pub fn caps_lock(&mut self, on: Option<bool>, shift: bool) {
         if !self.granted() || !self.mac_keyboard {
             self.caps = None;
             return;
@@ -318,8 +322,13 @@ impl ViewerControl {
         }
         // pressed while Shift was held: that Shift was not pressed by itself (one let go of just before goes first)
         self.shift_saw_input(false);
-        self.push(Event { kind: EventKind::KeyDown, mods: self.modifiers_held, code: CAPS_LOCK_CODE, arg: 0 });
-        self.push(Event { kind: EventKind::KeyUp, mods: self.modifiers_held, code: CAPS_LOCK_CODE, arg: 0 });
+        if shift {
+            // nor is one that this same reading shows down for the first time
+            self.shift_saw_input(true);
+        }
+        let mods = self.modifiers_held | if shift { Mods::SHIFT } else { 0 };
+        self.push(Event { kind: EventKind::KeyDown, mods, code: CAPS_LOCK_CODE, arg: 0 });
+        self.push(Event { kind: EventKind::KeyUp, mods, code: CAPS_LOCK_CODE, arg: 0 });
         self.caps_presses = self.caps_presses.saturating_add(1);
     }
 

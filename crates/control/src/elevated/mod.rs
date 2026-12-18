@@ -22,8 +22,8 @@
 //! Without the service everything works as before. The wire format is [`Frame`]: one tag byte and fixed fields, client
 //! to program only; the protocol number is part of the pipe's name, so an app and a program that disagree simply do
 //! not see each other (the page then offers to set it up again). A frame that came later within the protocol
-//! ([`Frame::CapsLock`], [`REVISION`] 2) only goes to a program whose file says it knows it: a program drops the
-//! connection over a tag it does not know, so an older one keeps doing the rest.
+//! ([`Frame::CapsLock`], [`REVISION`] 2, pressed by its place from 3) only goes to a program whose file says it takes
+//! it: a program drops the connection over a tag it does not know, so an older one keeps doing the rest.
 
 // The wire and the replay are plain data and tested everywhere; only Windows has a pipe to put them on.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -48,17 +48,20 @@ pub(crate) mod testing;
 
 /// Version of the pipe protocol.
 pub const PROTOCOL: u8 = 1;
-/// What the input program understands within [`PROTOCOL`]: 1 at first (0.3.6); 2 adds [`Frame::CapsLock`] (0.3.18).
-/// The program's file says it with [`REVISION_MARK`], which the app reads from the installed copy ([`revision_of`]);
-/// one set up before 0.3.18 says nothing and is 1. Unlike a file written next to it, the program itself cannot be
-/// out of step with what it says.
-pub const REVISION: u8 = 2;
-/// The revision that brought [`Frame::CapsLock`].
-pub(crate) const CAPS_LOCK_REVISION: u8 = 2;
+/// What the input program understands within [`PROTOCOL`]: 1 at first (0.3.6); 2 adds [`Frame::CapsLock`] (0.3.18); 3
+/// presses it by its place on the keyboard, so that the keyboard layout gives it its meaning with the modifiers held
+/// (0.4.1, [`CAPS_LOCK_REVISION`]). The program's file says it with [`REVISION_MARK`], which the app reads from the
+/// installed copy ([`revision_of`]); one set up before 0.3.18 says nothing and is 1. Unlike a file written next to it,
+/// the program itself cannot be out of step with what it says.
+pub const REVISION: u8 = 3;
+/// The revision from which the app hands [`Frame::CapsLock`] to the input program. 2 knew the frame but pressed
+/// `VK_CAPITAL`, which the keyboard layout never looks up: Shift+Caps Lock stayed Caps Lock where Japanese input with
+/// an English keyboard makes it 英数. For one of those the app presses the key itself, as for 1.
+pub(crate) const CAPS_LOCK_REVISION: u8 = 3;
 const _: () = assert!(CAPS_LOCK_REVISION <= REVISION);
 /// How the program's file says its [`REVISION`]. The program writes it into its log when it starts listening, which
 /// also keeps it in the file.
-pub const REVISION_MARK: &str = "(HdrCastInput revision 2)";
+pub const REVISION_MARK: &str = "(HdrCastInput revision 3)";
 const REVISION_PREFIX: &[u8] = b"(HdrCastInput revision ";
 
 /// The revision that a program's file (its bytes) says it is ([`REVISION_MARK`]); 1 when it says none.
@@ -99,7 +102,7 @@ pub struct HelperStatus {
     pub installed: bool,
     /// What is installed speaks another protocol than this app: it has to be set up again.
     pub outdated: bool,
-    /// What is installed speaks this protocol but is an older [`REVISION`] of it (set up before 0.3.18): it is used,
+    /// What is installed speaks this protocol but is an older [`REVISION`] of it (set up before 0.4.1): it is used,
     /// without what came later (the viewer's Caps Lock does not reach windows of programs run as administrator).
     /// Setting it up again brings it up to date.
     pub older: bool,
@@ -125,7 +128,7 @@ const BUTTON: u8 = 3;
 const WHEEL: u8 = 4;
 const MODIFIER: u8 = 5;
 const KEY: u8 = 6;
-/// Revision 2 ([`CAPS_LOCK_REVISION`]).
+/// Known from revision 2; handed over from [`CAPS_LOCK_REVISION`].
 const CAPS_LOCK: u8 = 7;
 
 /// One thing the app asks the helper to do. The first frame of a connection is always a [`Frame::Hello`].
@@ -138,7 +141,7 @@ pub(crate) enum Frame {
     Wheel(u8, i16),
     Modifier(u8, bool),
     Key(Key, bool),
-    /// The Caps Lock key goes down or up ([`crate::keys::CAPS_LOCK_CODE`]). Only for a program of
+    /// The key in Caps Lock's place goes down or up ([`crate::keys::CAPS_LOCK_CODE`]). Only for a program of
     /// [`CAPS_LOCK_REVISION`] or later.
     CapsLock(bool),
 }

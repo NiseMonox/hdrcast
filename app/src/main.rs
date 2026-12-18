@@ -27,6 +27,7 @@ mod sender_runner;
 mod share;
 mod state;
 mod status;
+mod system_shortcuts;
 mod tray;
 mod virtual_display;
 mod watch;
@@ -120,6 +121,10 @@ fn run_app(startup_invite: Option<String>, background: bool, instance: instance:
             }
             setup_logs.tagged("app", &format!("settings: {}", hdrcast_core::common::app_paths::config_dir().display()));
             setup_logs.tagged("app", &format!("this computer's device code: {}", state.device.code()));
+            // a shortcut of macOS's that the player had turned off when the app last ended (docs/design.md §9)
+            if let Some(line) = system_shortcuts::give_back_left_over() {
+                setup_logs.tagged("app", &line);
+            }
             live::restart(&state);
             // available to the group from the start, when the rules say so (it takes a moment: not on this thread)
             let starting = state.clone();

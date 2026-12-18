@@ -507,3 +507,23 @@ Mac 这边的做法见 design §3.3 的 macOS 一条和 §9、§9.2；全部只�
 - [ ] **主播不允许 / 没有驱动**：悬浮窗的显示器那一栏下面用灰字写原因，不自动重试；点 **虚拟显示器** 再要一次。
 - [ ] **断开**（0.3.17，两边都是）：在 Mac 上点停止：主播的虚拟屏 1 s 内消失（不再等 15 s）；在悬浮窗里改延迟：虚拟屏留着、不重做。
       主播断开了 Mac：约 5 s 后 Mac 自己再连一次，被拒，写 `<主播> disconnected you a moment ago: you can connect again in N s`。
+
+## 23. Control+空格 和 Shift+Caps Lock（0.4.1；Mac 当观众，主播是 Windows，两边都要 0.4.1）
+
+做法见 design §9（"`Control+Space`"、"带着修饰键按"）；只做过类型检查。主播的输入法里有日语（微软日语输入法）和别的（英语 / 中文）。
+
+- [ ] **Win+空格切输入法**：控制着主播，播放器有键盘时按 `Control+空格`：主播的输入法切到下一个（屏幕上出现切换提示），按住 `Control` 连按 `空格`
+      一个个往下切，松开 `Control` 停在那个上。Mac 自己的输入法不变。Mac 的日志第一次有
+      `[control] Control+Space reaches the host while the player has the keyboard (the Windows key+Space switches a PC's input method): …`。
+- [ ] **离开播放器就还给 Mac**：`Command+Tab` 切到别的程序：`Control+空格` 切的是 Mac 自己的输入法（和平常一样）；切回 mpv 又是主播的。点 **只看不控**、
+      停止观看、退出 HdrCast 之后同样是 Mac 自己的。
+- [ ] **Mac 上本来就关着**"选择上一个输入法"：控制时 `Control+空格` 照样到主播；退出 HdrCast 后 Mac 设置里仍是关着的（没被打开）。
+- [ ] **HdrCast 意外退出时**（控制着、播放器有键盘时在"活动监视器"里强制退出 HdrCast）：`Control+空格` 暂时不能切 Mac 的输入法；重新打开 HdrCast 就恢复，
+      日志有 `[app] macOS's shortcut for the previous input source (Control+Space) was left off when HdrCast last ended: it is on again`。
+- [ ] **找不到 macOS 的函数**时 → 日志说 `[control] Control+Space stays macOS's (the previous input source): it does not reach the host`：把 macOS 的版本发回来。
+- [ ] **Shift+Caps Lock 切日语 / 英语**：主播当前是日语输入法、在记事本里：Mac 上按住 `Shift` 按 `Caps Lock`：主播的输入法在日语（あ）和英数（A）之间切，
+      主播的大写锁定不变；单按 `Caps Lock` 照旧开关主播的大写锁定。`Command+Caps Lock` 切到ひらがな，`Option+Caps Lock` 切到カタカナ。
+      主播当前是英语或中文输入法时，`Shift+Caps Lock` 只开关大写锁定（和主播自己的键盘一样）。
+- [ ] **管理员窗口**：主播开着"控制以管理员身份运行的程序"，服务是 0.4.1 起设置的：前台是管理员窗口时 `Shift+Caps Lock` 一样切。服务是更早设置的：
+      设置页显示"重新设置"，管理员窗口里按 `Caps Lock` 没反应（普通窗口照常）。
+- [ ] **没切换** → 主播日志里看这一下到了没有（干跑时 `Caps Lock down`），把两边的日志和主播的键盘布局（日语设置里的"硬件键盘布局"）发回来。

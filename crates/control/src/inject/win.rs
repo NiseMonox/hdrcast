@@ -11,7 +11,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_XUP, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY, VK_APPS, VK_BACK, VK_CONTROL, VK_DELETE, VK_DIVIDE, VK_DOWN,
     VK_END, VK_ESCAPE, VK_F1, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_NUMPAD0, VK_PRIOR,
     VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP, VK_ADD, VK_DECIMAL,
-    VK_CAPITAL,
+    KEYEVENTF_SCANCODE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
@@ -22,6 +22,8 @@ use crate::keys::{Button, Key, Mods, NamedKey};
 
 const XBUTTON1: u32 = 1;
 const XBUTTON2: u32 = 2;
+/// Caps Lock's place on a PC keyboard: its scan code (set 1), whatever the layout makes of it.
+const CAPS_LOCK_SCAN: u16 = 0x3A;
 
 pub struct WinInjector {
     display: ScreenRect,
@@ -222,12 +224,27 @@ impl super::Injector for WinInjector {
     }
 
     fn caps_lock(&mut self, down: bool) {
-        vk_event(VK_CAPITAL, false, down);
+        let (vk, scan, flags) = caps_lock_input(down);
+        keyboard(vk, scan, flags);
     }
 
     fn set_display(&mut self, display: ScreenRect) {
         self.display = display;
     }
+}
+
+/// The key in Caps Lock's place going down or up, by its scan code rather than as `VK_CAPITAL` (0.4.1): Windows then
+/// looks it up in the keyboard layout as it does a real key's, so that the layout gives it the meaning it has there with
+/// the modifiers held now. A layout's table marks such a key as special (`KBDSPECIAL`); a key handed over as a virtual
+/// key is never looked up. Japanese input with an English keyboard (kbd101.dll) makes Shift+Caps Lock 英数, Ctrl+
+/// ひらがな, Alt+ カタカナ; a Japanese keyboard's key in that place (kbd106.dll) is 英数 itself, and Caps Lock with
+/// Shift. Elsewhere it is Caps Lock, as before.
+fn caps_lock_input(down: bool) -> (VIRTUAL_KEY, u16, KEYBD_EVENT_FLAGS) {
+    let mut flags = KEYEVENTF_SCANCODE;
+    if !down {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    (VIRTUAL_KEY(0), CAPS_LOCK_SCAN, flags)
 }
 
 pub fn display_rect(device_name: &str) -> Option<ScreenRect> {
@@ -264,4 +281,15 @@ pub fn display_rect(device_name: &str) -> Option<ScreenRect> {
         width: (r.right - r.left) as f64,
         height: (r.bottom - r.top) as f64,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caps_lock_goes_by_its_place_on_the_keyboard() {
+        assert_eq!(caps_lock_input(true), (VIRTUAL_KEY(0), 0x3A, KEYEVENTF_SCANCODE));
+        assert_eq!(caps_lock_input(false), (VIRTUAL_KEY(0), 0x3A, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP));
+    }
 }

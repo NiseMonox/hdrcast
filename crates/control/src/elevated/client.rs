@@ -89,8 +89,8 @@ struct Link {
     wanted: AtomicBool,
     /// A problem has been reported since the input program last worked: not again until it has.
     told: AtomicBool,
-    /// The input program of the connection knows [`Frame::CapsLock`]: its file says so (set up by 0.3.18 or later),
-    /// or it is one started by hand to try this build out.
+    /// The input program of the connection takes [`Frame::CapsLock`]: its file says so (set up by 0.4.1 or later,
+    /// [`CAPS_LOCK_REVISION`]), or it is one started by hand to try this build out.
     caps_lock: AtomicBool,
 }
 
@@ -237,7 +237,7 @@ impl ElevatedInjector {
         ));
     }
 
-    /// Hands Caps Lock to the input program when it knows the key; `false` when this program has to press it.
+    /// Hands Caps Lock to the input program when it presses it by its place; `false` when this program has to.
     fn caps_lock_via_helper(&mut self, down: bool) -> bool {
         self.link.caps_lock.load(Ordering::SeqCst) && self.via_helper(Frame::CapsLock(down))
     }
@@ -274,9 +274,10 @@ impl Injector for ElevatedInjector {
         }
     }
 
-    /// Through the input program when it knows the key (one set up by 0.3.18 or later), so that it reaches windows of
-    /// programs run as administrator too. Otherwise this program presses it: an older input program would drop the
-    /// connection over a frame it does not know.
+    /// Through the input program when it presses the key by its place on the keyboard (one set up by 0.4.1 or later),
+    /// so that it reaches windows of programs run as administrator too. Otherwise this program presses it: one set up by
+    /// 0.3.18 would press `VK_CAPITAL`, to which the keyboard layout gives no meaning of its own (Shift+Caps Lock would
+    /// stay Caps Lock under Japanese input), and an older one would drop the connection over a frame it does not know.
     fn caps_lock(&mut self, down: bool) {
         if self.caps_lock_via_helper(down) {
             return;
@@ -397,7 +398,7 @@ mod tests {
         let mut injector = ElevatedInjector::with_pipe(SCREEN, notices, &pipe);
         injector.activate(true);
         assert!(wait_until(|| said.lock().unwrap().iter().any(|l| l.contains("goes through"))), "{:?}", said.lock().unwrap());
-        // what an input program set up before 0.3.18 is (its file says no revision)
+        // what an input program set up before 0.4.1 is (its file says revision 2, or none)
         injector.link.caps_lock.store(false, Ordering::SeqCst);
         // (not `caps_lock` itself: that would press this computer's real Caps Lock)
         assert!(!injector.caps_lock_via_helper(true));

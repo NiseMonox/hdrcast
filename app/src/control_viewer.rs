@@ -26,6 +26,7 @@ use serde_json::{json, Value};
 
 use crate::clipboard_sync::{ClipLink, ClipboardSync};
 use crate::mpv_ipc::MpvIpcClient;
+use crate::system_shortcuts::SystemShortcuts;
 
 type LogFn = Arc<dyn Fn(&str) + Send + Sync>;
 /// Sends a side-channel datagram to the host; false when there is no path (or the host does not take them).
@@ -80,6 +81,8 @@ struct Inner {
     shift_noted: bool,
     /// The log says Caps Lock went to the host (once per session).
     caps_noted: bool,
+    /// macOS's shortcuts that are off while the player has the keyboard in control mode (Control+Space).
+    shortcuts: SystemShortcuts,
     last_state: Option<ControlState>,
     /// The screen the player is on, and since when it is as it is (measured once it stays put).
     screen: Screen,
@@ -441,6 +444,7 @@ impl ViewerControlLink {
         let mut modifier_note = None;
         let mut shift_note = None;
         let mut caps_note = None;
+        let shortcut_note;
         let virtual_note;
         let mut clip_notes = Vec::new();
         let (datagram, pick, clips) = {
@@ -448,15 +452,21 @@ impl ViewerControlLink {
             let inner = &mut *guard;
             let released = inner.released;
             let focused = inner.focused == Some(true);
-            let Some(control) = inner.control.as_mut() else { return };
+            let Some(control) = inner.control.as_mut() else {
+                inner.shortcuts.hold(false);
+                return;
+            };
             // This computer may control the host as soon as it connects: take it, unless the user gave it back.
             if control.state(now) == ControlState::Allowed && !released {
                 control.set_wants(true);
             }
             // The keyboard's own modifier keys, while the player has the keyboard: a Shift pressed by itself, and a
             // Mac's Command, Option and Control by themselves, and its Caps Lock.
-            let reading = if focused && control.granted() { keyboard_state() } else { None };
-            control.caps_lock(reading.and_then(|(_, caps)| caps));
+            let keyboard = focused && control.granted();
+            let reading = if keyboard { keyboard_state() } else { None };
+            // Control+Space (the Windows key+Space of a PC) reaches the player only while macOS's own is off
+            shortcut_note = inner.shortcuts.hold(keyboard);
+            control.caps_lock(reading.and_then(|(_, caps)| caps), reading.is_some_and(|(held, _)| held & Mods::SHIFT != 0));
             control.modifiers(reading.map(|(held, _)| held), now);
             if !inner.shift_noted && control.shift_taps() > 0 {
                 inner.shift_noted = true;
@@ -521,7 +531,7 @@ impl ViewerControlLink {
             };
             (datagram, pick, clips)
         };
-        for line in [note, modifier_note, shift_note, caps_note].into_iter().flatten() {
+        for line in [note, modifier_note, shift_note, caps_note, shortcut_note].into_iter().flatten() {
             (self.log)(line);
         }
         if let Some(line) = virtual_note {
@@ -629,6 +639,7 @@ impl ViewerControlLink {
         inner.clip = None;
         inner.sid.clear();
         let _ = &inner.last_state;
+        inner.shortcuts.hold(false);
         Self::sync_section(&mut inner, false);
     }
 
@@ -638,6 +649,7 @@ impl ViewerControlLink {
         inner.control = None;
         inner.displays = None;
         inner.clip = None;
+        inner.shortcuts.hold(false);
         Self::sync_section(&mut inner, false);
         inner.ipc = None;
     }

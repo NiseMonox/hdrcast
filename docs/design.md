@@ -1240,6 +1240,15 @@ answer: "hdrcast/v1/answer-device" gid  sid  t  ok(true|false)  reason  cands  �
     第一次读到时说 `[control] this Mac's Command, Option and Control keys reach the host by themselves too`。
   - 还是到不了主播的：macOS 自己先拿走的组合（`Command+Tab`、`Command+Space`、`Control+方向键` 切换 Space、截屏键），要这些得在观众端拦截键盘事件
     （Parsec 的"沉浸模式"，要辅助功能授权），没有做。Windows 观众的 Ctrl、Alt、Win 键不变（Win 键、`Alt+Tab` 在本机就被系统拿走了）。
+  - **`Control+Space`**（0.4.1 起，Mac 观众；主播不用改）：不是 Mac 的主播上它就是 Win+空格（切输入法），可 macOS 默认把它当"选择上一个输入法"
+    （符号热键 60）自己先拿走，mpv 收不到。播放器在控制模式下有键盘时（和读修饰键的条件一样），观众把这个热键关掉，`Control+Space` 就作为普通按键到 mpv
+    （`Ctrl+SPACE`），主播按 Win+空格；播放器失去键盘、收回控制、会话结束、观众停止时马上打开回来（`app/src/system_shortcuts.rs`）。
+    macOS 没有公开的办法：用 SkyLight 的 `CGSIsSymbolicHotKeyEnabled` / `CGSSetSymbolicHotKeyEnabled`（AltTab 关 `Command+Tab` 用的就是它们），
+    第一次要用时 dlopen / dlsym 找，找不到就不关，日志说一句 `[control] Control+Space stays macOS's (the previous input source): it does not reach the host`。
+    关之前先看：用户自己关掉的不动，也不打开；只打开 HdrCast 自己关的。关掉期间设置文件夹里有 `shortcuts-off.txt` 记着关了哪些，
+    HdrCast 没来得及打开回来就结束了（崩溃、被杀）时下次启动照它打开回来（日志 `[app] macOS's shortcut for the previous input source … is on again`）。
+    第一次关掉时观众日志说一句 `[control] Control+Space reaches the host while the player has the keyboard …`。只关这一个：别的组合仍是 macOS 的。
+    没在真机上验证。
 - **单独点一下 `Shift`**（0.3.13 起，Mac 和 Windows 观众；主播 0.3.12 起认得）。Windows 上的中文输入法（微软拼音、搜狗等）单独点一下 `Shift` 切中英文，
   可 mpv 不报单独的 Shift，0.3.12 及以前从哪种观众都切不了。Shift 也不能像 Mac 的另外三个那样在主播那边一直按住：mpv 把它并进字符里报（`A`、`!`，不带 Shift 位），
   主播执行每个键前按键带的修饰键位同步，按住的 Shift 会在每个字符前被松开又按下。所以只认"一次单独的点按"：
@@ -1254,16 +1263,26 @@ answer: "hdrcast/v1/answer-device" gid  sid  t  ok(true|false)  reason  cands  �
   - 每次会话第一次发出时日志说一句 `[control] a Shift pressed by itself went to the host (input methods switch language on it)`。
 - **`Caps Lock`**（0.3.14 起，Mac 观众；主播也要 0.3.14）。mpv 不报 `Caps Lock`，0.3.13 及以前在 Mac 上按它，主播那边没反应。
   Mac 的 `Caps Lock` 每按一次就在开、关之间切一次（没开"用大写锁定键切换 ABC 输入法"时），所以播放器有键盘时，观众在上面那个读数里看 Caps Lock 位
-  （`kCGEventFlagMaskAlphaShift`，0x10000），每变一次就发一个 `Caps Lock` 键下、紧跟一个键上；主播照着按一下自己的 `Caps Lock`
-  （Windows 注入 `VK_CAPITAL`，带扫描码），它在主播那边起什么作用就起什么作用（大写锁定、输入法的切换）。
+  （`kCGEventFlagMaskAlphaShift`，0x10000），每变一次就发一个 `Caps Lock` 键下、紧跟一个键上；主播照着按一下自己这个位置的键
+  （0.3.14～0.3.18 的 Windows 主播注入 `VK_CAPITAL`，0.4.1 起按扫描码，见下），它在主播那边起什么作用就起什么作用（大写锁定、输入法的切换）。
+  - **带着修饰键按**（0.4.1 起，双方都要）：日语输入法配英语键盘时，Windows 的键盘布局（kbd101.dll）把 `Shift+Caps Lock` 变成英数（切日语 / 英语），
+    `Ctrl+` 变成ひらがな、`Alt+` 变成カタカナ、`Ctrl+Shift+` 变成カナ；日语键盘（kbd106.dll）上这个位置本身是英数，`Shift+` 才是大写锁定
+    （本机这两个文件的 `KbdNlsLayerDescriptor` 表里读出来的）。0.3.18 及以前从 Mac 按 `Shift+Caps Lock`，主播只切了大写锁定，原因有两个：
+    主播那边没按住 Shift（观众只把 `Control`、`Option`、`Command` 单独按住，Shift 从不单独按住）；注入的是 `VK_CAPITAL` 这个虚拟键，Windows 不拿它去查布局表，
+    而布局表给这个键的扫描码标了 `KBDSPECIAL`（同样读出来的），表示它有上面这些特殊意义。所以 0.4.1 起：观众把读数里按着的 `Shift` 也放进这一下的修饰键
+    （另外三个本来就在主播那边按着；Shift 和 Caps Lock 在同一次读数里第一次出现时，这次 Shift 也不算单独点按）；Windows 主播照别的键那样在这一下周围按住
+    事件带的修饰键（`HostControl::caps_lock_press`；按完这一下就放开观众没单独按住的，也就是 Shift），并按扫描码 0x3A（`KEYEVENTF_SCANCODE`，不给虚拟键）注入，
+    让布局像对真键一样给它意义。
+    别的布局照旧是大写锁定。Mac 主播不按这些修饰键（它本来就不按 Caps Lock，单独按一下的 Shift 会切输入法）。0.3.14～0.3.18 的观众发来的这一下不带 Shift，照旧。
+    Sunshine 默认也按扫描码注入键（"Always Send Scancodes"）。按扫描码注入在日语输入下确实变成英数，还没在真机上验证。
   - 只转发"按了一下"，不让两边的状态一样：播放器拿到键盘时 Mac 是开是关不算按键，在别的窗口里、收回控制期间按的也不算。字母照 mpv 报的发
     （Mac 上的 mpv 用 `charactersIgnoringModifiers`，按苹果的说明只算 Shift、不算 Caps Lock，没在真机上验证），大小写由主播自己的 `Caps Lock` 决定。
   - 按住 `Shift` 时按的 `Caps Lock` 让这次 `Shift` 不算单独点按；单独点的 `Shift` 刚松开、还没发出去时按 `Caps Lock`：先发 Shift，再发 Caps Lock。
   - Windows 观众不转发：Windows 交给 mpv 的字符已经按观众本机的大写锁定变过大小写，主播再按一次会把字母又翻回去。Windows 观众的 `Caps Lock` 照旧只在本机起作用。
     Mac 观众开"用大写锁定键切换 ABC 输入法"时，短按只切 Mac 的输入法、不改这一位，主播收不到；长按打开大写锁定时才收到。
   - Windows 主播 0.3.18 起把 `Caps Lock` 和别的键一样交给输入服务（§9.1 的 `CapsLock` 帧，协议 1 的第 2 版），以管理员身份运行的窗口在前台时也按得到；
-    这要求输入服务是 0.3.18 起设置的。没开输入服务、还没连上它时由 HdrCast 自己按；输入服务是 0.3.17 及以前设置的（它的程序不认识这一帧，收到会断开连接）
-    时也由 HdrCast 自己按：交给输入服务、还没打出来的键先打（最多等 20 ms）再按，以管理员身份运行的窗口在前台时按不到，这时日志说一句
+    0.4.1 起只交给第 3 版（0.4.1 起设置的，按扫描码按）。没开输入服务、还没连上它时由 HdrCast 自己按；输入服务是 0.3.17 及以前设置的
+    （它的程序不认识这一帧，收到会断开连接）或 0.3.18 设置的（它按 `VK_CAPITAL`，日语输入下 `Shift+Caps Lock` 出不来英数）时也由 HdrCast 自己按：交给输入服务、还没打出来的键先打（最多等 20 ms）再按，以管理员身份运行的窗口在前台时按不到，这时日志说一句
     `[control] the viewer's Caps Lock does not reach a window of a program run as administrator: the HdrCast input service is from an older HdrCast and cannot press it (set it up again in Settings)`，
     设置页对这样的服务显示"重新设置"。0.3.14～0.3.17 的主播总是自己按（2026-12-18 Mac 观众实测：前台是以管理员身份运行的程序的窗口时按了没反应，主播日志有上面那句的旧版）。
     Mac 主播不理会（macOS 上程序发出的 `Caps Lock` 键切不了大写锁定）。
@@ -1313,10 +1332,11 @@ answer: "hdrcast/v1/answer-device" gid  sid  t  ok(true|false)  reason  cands  �
 - **协议**（`elevated::Frame`）：1 字节标签 + 定长字段，小端：`Hello`（显示器 x、y、宽、高，各 f64）、`Pointer`（x、y，u16）、`Button`（键、按下）、`Wheel`（轴、i16）、
   `Modifier`（位、按下）、`Key`（`Key::code()`，u32；按下），0.3.18 起还有 `CapsLock`（标签 7；按下，§9 的 `Caps Lock`）。协议号写在管道名里：应用和输入进程不一致时互相看不见；
   设置页拿装好时写下的协议号和这一版比，不一致就显示"重新设置"。
-  - **同一协议里后加的帧**（`elevated::REVISION`：第 1 版是 0.3.6 起的，第 2 版加了 `CapsLock`）。输入进程收到不认识的标签会断开连接，所以应用只把输入进程认识的帧交给它，
-    别的照旧自己注入。输入进程是第几版，由它自己的 exe 说：开始监听时日志那行末尾写 `(HdrCastInput revision 2)`（`REVISION_MARK`），这串字也就留在了文件里；
+  - **同一协议里后加的帧**（`elevated::REVISION`：第 1 版是 0.3.6 起的，第 2 版加了 `CapsLock`，第 3 版（0.4.1）按扫描码按它）。输入进程收到不认识的标签会断开连接，
+    所以应用只把输入进程认识的帧交给它，别的照旧自己注入；`CapsLock` 从第 3 版起才交（`CAPS_LOCK_REVISION`）。输入进程是第几版，由它自己的 exe 说：
+    开始监听时日志那行末尾写 `(HdrCastInput revision 3)`（`REVISION_MARK`），这串字也就留在了文件里；
     应用在装好的那份 exe 里找这串字（`revision_of`；设置页打开时、每次连上输入服务时），找不到就是第 1 版（0.3.17 及以前设置的）。不另写一个版本文件：
-    旧版应用关掉开关时不知道要删它、重新打开时不知道要改它，留下来就会和程序对不上，exe 自己说的不会。第 1 版的服务照样用（`Caps Lock` 以外都交给它），
+    旧版应用关掉开关时不知道要删它、重新打开时不知道要改它，留下来就会和程序对不上，exe 自己说的不会。第 1、2 版的服务照样用（`Caps Lock` 以外都交给它），
     设置页显示"这个服务来自旧版 HdrCast：除了 Caps Lock……"和"重新设置"（`HelperStatus.older`）。
 - **信任**。输入进程听从"这个用户自己的进程"写进管道的输入，不再多问：等于允许这个用户的普通程序越过 UAC 去操作管理员窗口（微软不把 UAC 当安全边界；Parsec 的服务也是同一个交换）。
   它能做的只有输入；只在有人被授予控制时才会被启动（服务按需启动），45 s 后自己退出；它是 SYSTEM，所以：程序放在 Program Files、令牌去掉全部特权、不碰安全桌面。设置页默认关着。
