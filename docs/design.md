@@ -1415,7 +1415,8 @@ ack    1 | 3 | serial u32 | 这之前的块都到了 u32 | 之后 64 块的位�
   虚拟屏和排列都留着等重连，这时也算在用。
 - **同一个观众同一块屏**：GUID 是 sha256("HdrCast virtual display\0" + 观众的身份) 的前 16 字节（身份是设备密钥，没有就是 peer id），序列号是 "H" + 12 个十六进制数；
   Windows 按它记住那块屏的设置（比如 HDR 下 SDR 内容的亮度）。
-- **观众的屏幕**：mpv 说播放器在哪块屏上（`display-names`：Windows 是 GDI 名，Mac 是产品名）和缩放（`display-hidpi-scale`）；大小、刷新率、HDR 取观众自己的显示器列表里那一块
+- **观众的屏幕**：mpv 说播放器在哪块屏上（`display-names`：Windows 是 GDI 名；Mac 上 mpv 0.41 给"英文名 (序列号)"，如 `Built-in Retina Display (4251086178)`，
+  和我们列表里的名字（`NSScreen.localizedName`，可能是另一种语言，同款显示器还带 macOS 加的 (1)、(2)）不一定对得上，所以按 `CGDisplaySerialNumber` 找，没有序列号再按去掉括号的名字）和缩放（`display-hidpi-scale`）；大小、刷新率、HDR 取观众自己的显示器列表里那一块
   （Windows：DXGI 的像素；Mac：Quartz 当前模式的像素大小、NSScreen 的 EDR 余量 > 1 算 HDR），找不到就用 mpv 的 `display-width/height/fps`。
   再整理成主播会做的样子：偶数、640～8192、23～500 Hz（不知道就 60）、缩放取最近的 Windows 档位（100、125、…、500）。屏幕 1 s 不变才量，
   日志 `[control] the player is on a screen of 3024x1964 at 120 Hz, scaled 200 %, HDR`。
