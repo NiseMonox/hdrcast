@@ -21,7 +21,9 @@
 //!
 //! Without the service everything works as before. The wire format is [`Frame`]: one tag byte and fixed fields, client
 //! to program only; the protocol number is part of the pipe's name, so an app and a program that disagree simply do
-//! not see each other (the page then offers to set it up again).
+//! not see each other (the page then offers to set it up again). A frame that came later within the protocol
+//! ([`Frame::CapsLock`], [`REVISION`] 2) only goes to a program whose file says it knows it: a program drops the
+//! connection over a tag it does not know, so an older one keeps doing the rest.
 
 // The wire and the replay are plain data and tested everywhere; only Windows has a pipe to put them on.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -46,6 +48,36 @@ pub(crate) mod testing;
 
 /// Version of the pipe protocol.
 pub const PROTOCOL: u8 = 1;
+/// What the input program understands within [`PROTOCOL`]: 1 at first (0.3.6); 2 adds [`Frame::CapsLock`] (0.3.18).
+/// The program's file says it with [`REVISION_MARK`], which the app reads from the installed copy ([`revision_of`]);
+/// one set up before 0.3.18 says nothing and is 1. Unlike a file written next to it, the program itself cannot be
+/// out of step with what it says.
+pub const REVISION: u8 = 2;
+/// The revision that brought [`Frame::CapsLock`].
+pub(crate) const CAPS_LOCK_REVISION: u8 = 2;
+const _: () = assert!(CAPS_LOCK_REVISION <= REVISION);
+/// How the program's file says its [`REVISION`]. The program writes it into its log when it starts listening, which
+/// also keeps it in the file.
+pub const REVISION_MARK: &str = "(HdrCastInput revision 2)";
+const REVISION_PREFIX: &[u8] = b"(HdrCastInput revision ";
+
+/// The revision that a program's file (its bytes) says it is ([`REVISION_MARK`]); 1 when it says none.
+pub fn revision_of(file: &[u8]) -> u8 {
+    let mut rest = file;
+    // the first byte alone rules out nearly every place, without comparing the rest
+    while let Some(at) = rest.windows(REVISION_PREFIX.len()).position(|w| w[0] == REVISION_PREFIX[0] && w == REVISION_PREFIX) {
+        rest = &rest[at + REVISION_PREFIX.len()..];
+        let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        // the digits and the closing bracket: anything else is not the mark (the program may hold the prefix alone)
+        if (1..=3).contains(&digits) && rest.get(digits) == Some(&b')') {
+            if let Ok(revision) = std::str::from_utf8(&rest[..digits]).unwrap_or("").parse() {
+                return revision;
+            }
+        }
+    }
+    1
+}
+
 /// The input program (and service), and the name it has in the program files folder.
 pub const HELPER_EXE: &str = "HdrCastInput.exe";
 /// The Windows service that starts the input program in the user's session.
@@ -67,6 +99,10 @@ pub struct HelperStatus {
     pub installed: bool,
     /// What is installed speaks another protocol than this app: it has to be set up again.
     pub outdated: bool,
+    /// What is installed speaks this protocol but is an older [`REVISION`] of it (set up before 0.3.18): it is used,
+    /// without what came later (the viewer's Caps Lock does not reach windows of programs run as administrator).
+    /// Setting it up again brings it up to date.
+    pub older: bool,
     /// The input program is running and listening right now.
     pub running: bool,
     /// This app runs as administrator itself: its own input reaches every window, no service is needed.
@@ -89,6 +125,8 @@ const BUTTON: u8 = 3;
 const WHEEL: u8 = 4;
 const MODIFIER: u8 = 5;
 const KEY: u8 = 6;
+/// Revision 2 ([`CAPS_LOCK_REVISION`]).
+const CAPS_LOCK: u8 = 7;
 
 /// One thing the app asks the helper to do. The first frame of a connection is always a [`Frame::Hello`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -100,6 +138,9 @@ pub(crate) enum Frame {
     Wheel(u8, i16),
     Modifier(u8, bool),
     Key(Key, bool),
+    /// The Caps Lock key goes down or up ([`crate::keys::CAPS_LOCK_CODE`]). Only for a program of
+    /// [`CAPS_LOCK_REVISION`] or later.
+    CapsLock(bool),
 }
 
 /// Bytes that are not a frame this protocol knows: the connection is dropped.
@@ -131,6 +172,7 @@ impl Frame {
                 out.extend_from_slice(&key.code().to_le_bytes());
                 out.push(down as u8);
             }
+            Frame::CapsLock(down) => out.extend_from_slice(&[CAPS_LOCK, down as u8]),
         }
     }
 
@@ -143,6 +185,7 @@ impl Frame {
             BUTTON | MODIFIER => 3,
             WHEEL => 4,
             KEY => 6,
+            CAPS_LOCK => 2,
             _ => return Err(BadFrame),
         };
         if bytes.len() < len {
@@ -164,6 +207,7 @@ impl Frame {
             WHEEL if body[0] <= 1 => Frame::Wheel(body[0], i16::from_le_bytes([body[1], body[2]])),
             MODIFIER if Mods::ALL.iter().any(|(bit, _)| *bit == body[0]) => Frame::Modifier(body[0], body[1] != 0),
             KEY => Frame::Key(Key::from_code(u32::from_le_bytes([body[0], body[1], body[2], body[3]])).ok_or(BadFrame)?, body[4] != 0),
+            CAPS_LOCK => Frame::CapsLock(body[0] != 0),
             _ => return Err(BadFrame),
         };
         Ok(Some((frame, len)))
@@ -181,12 +225,14 @@ pub(crate) struct Replay {
     keys: HashSet<Key>,
     buttons: HashSet<Button>,
     mods: u8,
+    /// Caps Lock went down and has not come up yet.
+    caps_lock: bool,
 }
 
 impl Replay {
     /// `make` builds the injector for the display of the connection's Hello.
     pub(crate) fn new(make: impl FnMut(ScreenRect) -> Box<dyn Injector> + Send + 'static) -> Self {
-        Self { make: Box::new(make), injector: None, keys: HashSet::new(), buttons: HashSet::new(), mods: 0 }
+        Self { make: Box::new(make), injector: None, keys: HashSet::new(), buttons: HashSet::new(), mods: 0, caps_lock: false }
     }
 
     /// `false` when the frame has no business here (anything before the Hello, more keys held than hands exist):
@@ -229,6 +275,10 @@ impl Replay {
                 }
                 injector.key(key, down);
             }
+            Frame::CapsLock(down) => {
+                self.caps_lock = down;
+                injector.caps_lock(down);
+            }
         }
         true
     }
@@ -248,6 +298,9 @@ impl Replay {
             }
         }
         self.mods = 0;
+        if std::mem::take(&mut self.caps_lock) {
+            injector.caps_lock(false);
+        }
     }
 }
 
@@ -281,6 +334,8 @@ mod tests {
             Frame::Key(Key::Char('中'), false),
             Frame::Key(Key::Named(NamedKey::F12), true),
             Frame::Key(Key::Named(NamedKey::Menu), false),
+            Frame::CapsLock(true),
+            Frame::CapsLock(false),
         ]
     }
 
@@ -362,11 +417,42 @@ mod tests {
         replay.apply(Frame::Key(Key::Named(NamedKey::Tab), true));
         replay.apply(Frame::Key(Key::Char('x'), true));
         replay.apply(Frame::Key(Key::Char('x'), false)); // released properly: not released again
+        replay.apply(Frame::CapsLock(true));
         let before = rec.lines().len();
         drop(replay);
         let mut after: Vec<String> = rec.lines()[before..].to_vec();
         after.sort();
-        assert_eq!(after, ["Left up", "Named(Tab) up", "mod1 up"]);
+        assert_eq!(after, ["CapsLock up", "Left up", "Named(Tab) up", "mod1 up"]);
+    }
+
+    #[test]
+    fn caps_lock_is_a_frame_of_its_own_and_a_press_of_it_is_not_let_go_of_twice() {
+        let mut bytes = Vec::new();
+        Frame::CapsLock(true).encode(&mut bytes);
+        assert_eq!(bytes, [CAPS_LOCK, 1]);
+        assert_eq!(Frame::decode(&[CAPS_LOCK, 0, KEY]), Ok(Some((Frame::CapsLock(false), 2))));
+        let rec = Recorder::default();
+        let (mut replay, _) = replay_into(&rec);
+        replay.apply(Frame::Hello(SCREEN));
+        replay.apply(Frame::CapsLock(true));
+        replay.apply(Frame::CapsLock(false));
+        drop(replay);
+        assert_eq!(rec.lines(), ["CapsLock down", "CapsLock up"]);
+    }
+
+    #[test]
+    fn a_programs_file_says_its_revision_and_one_that_says_none_is_the_first() {
+        assert_eq!(REVISION_MARK, format!("(HdrCastInput revision {REVISION})"));
+        assert_eq!(revision_of(b""), 1);
+        assert_eq!(revision_of(b"MZ\x90\0 an older program with no mark"), 1);
+        let mut file = b"MZ...".to_vec();
+        file.extend_from_slice(REVISION_MARK.as_bytes());
+        file.extend_from_slice(b"...");
+        assert_eq!(revision_of(&file), REVISION);
+        // the prefix alone (somewhere else in the file), then the mark
+        assert_eq!(revision_of(b"(HdrCastInput revision \x01\x02 ... (HdrCastInput revision 7)"), 7);
+        assert_eq!(revision_of(b"(HdrCastInput revision 2"), 1, "cut off");
+        assert_eq!(revision_of(b"(HdrCastInput revision 1234)"), 1, "no such revision");
     }
 
     #[test]

@@ -1261,9 +1261,11 @@ answer: "hdrcast/v1/answer-device" gid  sid  t  ok(true|false)  reason  cands  �
   - 按住 `Shift` 时按的 `Caps Lock` 让这次 `Shift` 不算单独点按；单独点的 `Shift` 刚松开、还没发出去时按 `Caps Lock`：先发 Shift，再发 Caps Lock。
   - Windows 观众不转发：Windows 交给 mpv 的字符已经按观众本机的大写锁定变过大小写，主播再按一次会把字母又翻回去。Windows 观众的 `Caps Lock` 照旧只在本机起作用。
     Mac 观众开"用大写锁定键切换 ABC 输入法"时，短按只切 Mac 的输入法、不改这一位，主播收不到；长按打开大写锁定时才收到。
-  - Windows 主播的 `Caps Lock` 总由 HdrCast 自己按，不经过输入服务（§9.1 的协议里没有它）：交给输入服务、还没打出来的键先打（最多等 20 ms）再按。
-    所以以管理员身份运行的窗口在前台时按不到，这时日志说一句
-    `[control] the viewer's Caps Lock does not reach a window of a program run as administrator (the HdrCast input service cannot press it)`。
+  - Windows 主播 0.3.18 起把 `Caps Lock` 和别的键一样交给输入服务（§9.1 的 `CapsLock` 帧，协议 1 的第 2 版），以管理员身份运行的窗口在前台时也按得到；
+    这要求输入服务是 0.3.18 起设置的。没开输入服务、还没连上它时由 HdrCast 自己按；输入服务是 0.3.17 及以前设置的（它的程序不认识这一帧，收到会断开连接）
+    时也由 HdrCast 自己按：交给输入服务、还没打出来的键先打（最多等 20 ms）再按，以管理员身份运行的窗口在前台时按不到，这时日志说一句
+    `[control] the viewer's Caps Lock does not reach a window of a program run as administrator: the HdrCast input service is from an older HdrCast and cannot press it (set it up again in Settings)`，
+    设置页对这样的服务显示"重新设置"。0.3.14～0.3.17 的主播总是自己按（2026-12-18 Mac 观众实测：前台是以管理员身份运行的程序的窗口时按了没反应，主播日志有上面那句的旧版）。
     Mac 主播不理会（macOS 上程序发出的 `Caps Lock` 键切不了大写锁定）。
   - 每次会话第一次发出时观众日志说一句 `[control] Caps Lock went to the host: each press of it here presses the host's`；主播是 dry run 时日志写
     `Caps Lock down` / `up`。
@@ -1309,8 +1311,13 @@ answer: "hdrcast/v1/answer-device" gid  sid  t  ok(true|false)  reason  cands  �
   向服务管理器注册服务 `HdrCastInput`（`CreateServiceW`：LocalSystem、按需启动、命令行里程序带引号），并设服务的访问控制：SYSTEM 和管理员照默认，装它的这个用户只能**查询和启动**，不能停止、修改、删除。
   关掉开关就是同样的 `uninstall`（停服务、删服务、删这两个文件和空文件夹；用应用旁边那份来跑，装好的那份删不掉自己）。服务管理器是直接调 API 问的，不看任何工具的输出，所以和系统语言无关。
 - **协议**（`elevated::Frame`）：1 字节标签 + 定长字段，小端：`Hello`（显示器 x、y、宽、高，各 f64）、`Pointer`（x、y，u16）、`Button`（键、按下）、`Wheel`（轴、i16）、
-  `Modifier`（位、按下）、`Key`（`Key::code()`，u32；按下）。`Caps Lock`（0.3.14，§9）不在里面：应用自己按。协议号写在管道名里：应用和输入进程不一致时互相看不见；设置页拿装好时写下的协议号和这一版比，
-  不一致就显示"重新设置"。
+  `Modifier`（位、按下）、`Key`（`Key::code()`，u32；按下），0.3.18 起还有 `CapsLock`（标签 7；按下，§9 的 `Caps Lock`）。协议号写在管道名里：应用和输入进程不一致时互相看不见；
+  设置页拿装好时写下的协议号和这一版比，不一致就显示"重新设置"。
+  - **同一协议里后加的帧**（`elevated::REVISION`：第 1 版是 0.3.6 起的，第 2 版加了 `CapsLock`）。输入进程收到不认识的标签会断开连接，所以应用只把输入进程认识的帧交给它，
+    别的照旧自己注入。输入进程是第几版，由它自己的 exe 说：开始监听时日志那行末尾写 `(HdrCastInput revision 2)`（`REVISION_MARK`），这串字也就留在了文件里；
+    应用在装好的那份 exe 里找这串字（`revision_of`；设置页打开时、每次连上输入服务时），找不到就是第 1 版（0.3.17 及以前设置的）。不另写一个版本文件：
+    旧版应用关掉开关时不知道要删它、重新打开时不知道要改它，留下来就会和程序对不上，exe 自己说的不会。第 1 版的服务照样用（`Caps Lock` 以外都交给它），
+    设置页显示"这个服务来自旧版 HdrCast：除了 Caps Lock……"和"重新设置"（`HelperStatus.older`）。
 - **信任**。输入进程听从"这个用户自己的进程"写进管道的输入，不再多问：等于允许这个用户的普通程序越过 UAC 去操作管理员窗口（微软不把 UAC 当安全边界；Parsec 的服务也是同一个交换）。
   它能做的只有输入；只在有人被授予控制时才会被启动（服务按需启动），45 s 后自己退出；它是 SYSTEM，所以：程序放在 Program Files、令牌去掉全部特权、不碰安全桌面。设置页默认关着。
 - **不碰安全桌面是有意的**。要操作 UAC 提示和锁屏，输入进程得每次发输入前先切到当前的输入桌面（Sunshine 就是这么做的）；那样用户的任何程序都能经管道替 UAC 提示按"是"。

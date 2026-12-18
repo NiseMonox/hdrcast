@@ -10,7 +10,7 @@ export const state = {
   settings: null,      // { ui, sender, receiver }
   access: null,        // who may connect and control: { rev, available, others, devices }
   autostart: null,     // starting at sign-in, as the system has it: { supported, on, other, disabled }
-  inputHelper: null,   // the input service, as the system has it: { supported, installed, outdated, running, notNeeded, bundled }
+  inputHelper: null,   // the input service, as the system has it: { supported, installed, outdated, older, running, notNeeded, bundled }
   status: null,        // the latest runtime snapshot (pushed a few times a second)
   group: null,
   tools: null,

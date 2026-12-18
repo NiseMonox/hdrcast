@@ -33,7 +33,7 @@ mod windows_main {
     use std::time::Duration;
 
     use hdrcast_control::elevated::server::{self, Left, StopEvent};
-    use hdrcast_control::elevated::{pipe_name, service, setup, SERVICE_NAME};
+    use hdrcast_control::elevated::{pipe_name, service, setup, REVISION_MARK, SERVICE_NAME};
 
     /// How long the input program stays after the last HdrCast went away (HdrCast starts the service again when it
     /// needs it).
@@ -120,7 +120,8 @@ mod windows_main {
                 return 4;
             }
         };
-        setup::log(&format!("serve: listening for {sid}, elevated: {}", setup::is_elevated()));
+        // the mark also keeps this program's revision in its file, where the app reads it (elevated::revision_of)
+        setup::log(&format!("serve: listening for {sid}, elevated: {} {REVISION_MARK}", setup::is_elevated()));
         let left = server::wait_until_done(&server, STAY, stop.as_ref());
         // clients that are still connected are let go of, and let go of what they hold
         server.stop();

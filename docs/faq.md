@@ -220,6 +220,9 @@ sends it. Nothing runs the rest of the time: the service is not started at boot,
 the last viewer. The same switch takes it away again.
 
 - Without it, **Activity** says so when it notices: *Windows refuses the viewer's mouse and keyboard right now…*.
+- After an update, Settings may show **Set up again** in place of the switch: the service was set up by an older
+  HdrCast. One set up before 0.3.18 still types everything but a Mac viewer's `Caps Lock`; setting it up again (Windows
+  asks once more) brings it up to date.
 - It is the trade Parsec makes, too: any program running as you can ask the program to type, and so can reach windows
   of programs run as administrator without Windows' prompt. The program has every privilege taken off, only types, and
   only on your own desktop. If that is more than you want, leave it off, or run the program you want to control

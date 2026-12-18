@@ -379,14 +379,18 @@ remux 子进程的 `inputbw=5465531`，观众走 `ffmpeg -f data` → 守卫 →
 - [ ] 按住 `Shift` 去点别的窗口再松开、按住 `Shift` 点回播放窗口再松开：主播的都不切换。
 - [ ] 主播是 0.3.11：单点 `Shift` 没反应（和以前一样），别的键照常。
 
-## 22. Mac 观众的 Caps Lock（0.3.14；design §9 "Caps Lock"）
+## 22. Mac 观众的 Caps Lock（0.3.14，管理员窗口 0.3.18；design §9 "Caps Lock"、§9.1 "同一协议里后加的帧"）
 
 Windows 这边当主播，观众是 Mac（Mac 那边的步骤见 macos-checklist 第 21 步），两边都要 0.3.14。
 
 - [ ] Mac 上每按一次 `Caps Lock`，主播的 `Caps Lock` 跟着切一次（屏幕上的大写指示 / 输入法的"A"），记事本里打出的字母大小写跟着变。
-- [ ] 打开"控制以管理员身份运行的程序"后，前台是管理员窗口（管理员身份的记事本）时按 `Caps Lock`：主播的不切换，日志有一句
-      `[control] the viewer's Caps Lock does not reach a window of a program run as administrator (the HdrCast input service cannot press it)`；
-      其它键照常。换回普通窗口再按：照常切换。
+- [ ] 打开"控制以管理员身份运行的程序"（服务是 0.3.18 起设置的）后，前台是管理员窗口（管理员身份的记事本、这台电脑上的 Claude 桌面版）时按
+      `Caps Lock`：主播的照样切换，管理员窗口里打出的字母大小写跟着变（0.3.18）。
+- [ ] 服务是 0.3.17 及以前设置的：设置页显示"这个服务来自旧版 HdrCast：除了 Caps Lock……"和"重新设置"按钮。前台是管理员窗口时按 `Caps Lock`：
+      主播的不切换，日志有一句
+      `[control] the viewer's Caps Lock does not reach a window of a program run as administrator: the HdrCast input service is from an older HdrCast and cannot press it (set it up again in Settings)`；
+      其它键照常，换回普通窗口再按照常切换。点"重新设置"（Windows 权限确认）：设置页回到"已打开"，`C:\ProgramData\HdrCast\input-helper.log`
+      里输入进程开始监听那行末尾是 `(HdrCastInput revision 2)`，之后管理员窗口里也能切换。
 - [ ] 快速打字中途按 `Caps Lock`（`ab` 然后 Caps 然后 `cd`）：`ab` 是原来的大小写，`cd` 是切换后的，顺序不乱。
 - [ ] 主播是 0.3.13：Mac 按 `Caps Lock` 没反应（和以前一样），别的键照常。
 

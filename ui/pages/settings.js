@@ -59,6 +59,7 @@ function adminInputHint(helper, waiting) {
   if (helper.notNeeded) return t('settings.adminInputNotNeeded');
   if (!helper.bundled && !helper.installed) return t('settings.adminInputMissing');
   if (helper.outdated) return t('settings.adminInputOutdated');
+  if (helper.older) return t('settings.adminInputOlder');
   return t(helper.installed ? 'settings.adminInputOn' : 'settings.adminInputHint');
 }
 
@@ -79,7 +80,7 @@ function AdminInputRow({ helper }) {
   let control;
   if (helper.notNeeded) {
     control = html`<span class="value">${t('settings.adminInputNotNeededBadge')}</span>`;
-  } else if (helper.outdated) {
+  } else if (helper.outdated || helper.older) {
     control = html`<button class="btn tinted" disabled=${waiting} onClick=${() => setAdminInput(true, setWaiting)}>
       <${Icon} name="shield" />${t('settings.adminInputUpdate')}</button>`;
   } else {

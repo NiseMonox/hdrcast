@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
 
-use super::{pipe_name, setup, Frame, SERVICE_NAME};
+use super::{pipe_name, setup, Frame, CAPS_LOCK_REVISION, SERVICE_NAME};
 use crate::inject::{Injector, Notices, ScreenRect, WinInjector};
 use crate::keys::{Button, Key};
 
@@ -29,8 +29,9 @@ const RETRY_EVERY: Duration = Duration::from_secs(5);
 /// How often Windows' refusal is looked for while the input program is not used, and how often it may be reported.
 const LOOK_EVERY: Duration = Duration::from_secs(2);
 const WARN_EVERY: Duration = Duration::from_secs(120);
-/// How long the input program may take to type what it was handed. Caps Lock, which this program presses itself
-/// ([`ElevatedInjector::caps_lock`]), waits until that long after the last of it, so that it does not overtake a key.
+/// How long the input program may take to type what it was handed. Caps Lock, which this program presses itself when
+/// the input program is too old for it ([`ElevatedInjector::caps_lock`]), waits until that long after the last of
+/// it, so that it does not overtake a key.
 const HELPER_CATCH_UP: Duration = Duration::from_millis(20);
 
 pub(crate) fn open(pipe: &str) -> std::io::Result<std::fs::File> {
@@ -88,6 +89,9 @@ struct Link {
     wanted: AtomicBool,
     /// A problem has been reported since the input program last worked: not again until it has.
     told: AtomicBool,
+    /// The input program of the connection knows [`Frame::CapsLock`]: its file says so (set up by 0.3.18 or later),
+    /// or it is one started by hand to try this build out.
+    caps_lock: AtomicBool,
 }
 
 pub(crate) struct ElevatedInjector {
@@ -154,9 +158,12 @@ impl ElevatedInjector {
         let spawned = std::thread::Builder::new().name("input-helper-connect".into()).spawn(move || {
             match connect(display, fixed_pipe.as_deref()) {
                 Ok(file) => {
+                    // read from the installed program's file here, not on the thread that injects
+                    let caps_lock = fixed_pipe.is_some() || setup::installed_revision() >= CAPS_LOCK_REVISION;
                     let mut slot = link.pipe.lock().unwrap();
                     // control may have been given back while the program came up: then nobody wants the connection
                     if link.wanted.load(Ordering::SeqCst) {
+                        link.caps_lock.store(caps_lock, Ordering::SeqCst);
                         *slot = Some((file, display));
                         drop(slot);
                         link.told.store(false, Ordering::SeqCst);
@@ -229,6 +236,11 @@ impl ElevatedInjector {
             "[control] Windows refuses the viewer's mouse and keyboard right now: usually a window of a program run as administrator is in front (or the screen is locked); {advice}"
         ));
     }
+
+    /// Hands Caps Lock to the input program when it knows the key; `false` when this program has to press it.
+    fn caps_lock_via_helper(&mut self, down: bool) -> bool {
+        self.link.caps_lock.load(Ordering::SeqCst) && self.via_helper(Frame::CapsLock(down))
+    }
 }
 
 impl Injector for ElevatedInjector {
@@ -262,9 +274,13 @@ impl Injector for ElevatedInjector {
         }
     }
 
-    /// Always pressed by this program: the input program has no frame for it (one set up before 0.3.14 would drop
-    /// the connection over a key it does not know), so it does not reach a window of a program run as administrator.
+    /// Through the input program when it knows the key (one set up by 0.3.18 or later), so that it reaches windows of
+    /// programs run as administrator too. Otherwise this program presses it: an older input program would drop the
+    /// connection over a frame it does not know.
     fn caps_lock(&mut self, down: bool) {
+        if self.caps_lock_via_helper(down) {
+            return;
+        }
         if down {
             // keys handed to the input program a moment ago may not be typed yet: they go first, or one of them
             // could come out in the other case
@@ -274,7 +290,7 @@ impl Injector for ElevatedInjector {
             if !self.caps_told && self.link.pipe.lock().unwrap().is_some() && input_is_blocked() {
                 self.caps_told = true;
                 (self.notices)(
-                    "[control] the viewer's Caps Lock does not reach a window of a program run as administrator (the HdrCast input service cannot press it)",
+                    "[control] the viewer's Caps Lock does not reach a window of a program run as administrator: the HdrCast input service is from an older HdrCast and cannot press it (set it up again in Settings)",
                 );
             }
         }
@@ -348,6 +364,47 @@ mod tests {
         assert_eq!(rec.wait_for(3), ["move 1,2", "mod1 down", "Char('a') down"]);
         injector.activate(false);
         assert_eq!(rec.wait_for(5)[3..], ["Char('a') up", "mod1 up"]);
+        server.stop();
+    }
+
+    #[test]
+    fn caps_lock_goes_through_a_helper_that_knows_it_in_line_with_the_keys() {
+        let rec = Recorder::default();
+        let (server, pipe) = helper_listening("caps", &rec);
+        let (notices, said) = notices();
+        let mut injector = ElevatedInjector::with_pipe(SCREEN, notices, &pipe);
+        injector.activate(true);
+        // before it is connected the injector would press the real Caps Lock: wait for the helper
+        assert!(wait_until(|| said.lock().unwrap().iter().any(|l| l.contains("goes through"))), "{:?}", said.lock().unwrap());
+        injector.key(Key::Char('a'), true);
+        injector.key(Key::Char('a'), false);
+        injector.caps_lock(true);
+        injector.caps_lock(false);
+        injector.key(Key::Char('b'), true);
+        injector.key(Key::Char('b'), false);
+        assert_eq!(
+            rec.wait_for(6),
+            ["Char('a') down", "Char('a') up", "CapsLock down", "CapsLock up", "Char('b') down", "Char('b') up"]
+        );
+        server.stop();
+    }
+
+    #[test]
+    fn a_helper_that_does_not_know_caps_lock_is_not_handed_it_and_keeps_the_rest() {
+        let rec = Recorder::default();
+        let (server, pipe) = helper_listening("older", &rec);
+        let (notices, said) = notices();
+        let mut injector = ElevatedInjector::with_pipe(SCREEN, notices, &pipe);
+        injector.activate(true);
+        assert!(wait_until(|| said.lock().unwrap().iter().any(|l| l.contains("goes through"))), "{:?}", said.lock().unwrap());
+        // what an input program set up before 0.3.18 is (its file says no revision)
+        injector.link.caps_lock.store(false, Ordering::SeqCst);
+        // (not `caps_lock` itself: that would press this computer's real Caps Lock)
+        assert!(!injector.caps_lock_via_helper(true));
+        assert!(!injector.caps_lock_via_helper(false));
+        injector.key(Key::Char('a'), true);
+        injector.key(Key::Char('a'), false);
+        assert_eq!(rec.wait_for(2), ["Char('a') down", "Char('a') up"], "the connection is still there, and no Caps Lock went down it");
         server.stop();
     }
 

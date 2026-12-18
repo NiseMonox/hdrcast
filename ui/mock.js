@@ -71,8 +71,9 @@ const db = {
   // the input service (Windows only)
   inputHelper: {
     supported: !mac,
-    installed: q.get('helper') === 'on' || q.get('helper') === 'old',
+    installed: ['on', 'old', 'older'].includes(q.get('helper')),
     outdated: q.get('helper') === 'old',
+    older: q.get('helper') === 'older',
     running: false,
     notNeeded: q.get('helper') === 'notneeded',
     bundled: q.get('helper') !== 'missing',
@@ -340,7 +341,7 @@ const api = {
   },
   input_helper_get: () => db.inputHelper,
   input_helper_set({ on }) {
-    db.inputHelper = { ...db.inputHelper, installed: on, outdated: false, running: false };
+    db.inputHelper = { ...db.inputHelper, installed: on, outdated: false, older: false, running: false };
     return db.inputHelper;
   },
   autostart_get: () => db.autostart,

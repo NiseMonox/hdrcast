@@ -53,4 +53,7 @@ impl Injector for Recorder {
     fn key(&mut self, key: Key, down: bool) {
         self.push(format!("{key:?} {}", if down { "down" } else { "up" }));
     }
+    fn caps_lock(&mut self, down: bool) {
+        self.push(format!("CapsLock {}", if down { "down" } else { "up" }));
+    }
 }

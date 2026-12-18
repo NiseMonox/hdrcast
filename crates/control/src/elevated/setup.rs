@@ -38,7 +38,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 use super::server::Descriptor;
-use super::{pipe_name, HelperStatus, HELPER_EXE, PROTOCOL, SERVICE_DISPLAY_NAME, SERVICE_NAME};
+use super::{pipe_name, revision_of, HelperStatus, HELPER_EXE, PROTOCOL, REVISION, SERVICE_DISPLAY_NAME, SERVICE_NAME};
 
 /// How long the app waits for the elevated copy (the user may take a while over Windows' prompt).
 pub const PROMPT_TIMEOUT: Duration = Duration::from_secs(180);
@@ -74,6 +74,12 @@ const PROTOCOL_FILE: &str = "protocol";
 /// The protocol the installed program speaks, as the installation wrote it down.
 fn installed_protocol() -> Option<u8> {
     std::fs::read_to_string(install_dir().join(PROTOCOL_FILE)).ok()?.trim().parse().ok()
+}
+
+/// The revision of the protocol the installed program understands, as its own file says it ([`revision_of`]); 1
+/// when it cannot be read.
+pub(crate) fn installed_revision() -> u8 {
+    std::fs::read(installed_exe()).map_or(1, |file| revision_of(&file))
 }
 
 /// The program's own log (what it was asked to do, and why it could not): there is no window to say it in.
@@ -192,10 +198,12 @@ pub(crate) fn pipe_exists(pipe: &str) -> bool {
 
 pub fn status() -> HelperStatus {
     let installed = installed_exe().is_file() && service_exists(SERVICE_NAME);
+    let outdated = installed && installed_protocol() != Some(PROTOCOL);
     HelperStatus {
         supported: true,
         installed,
-        outdated: installed && installed_protocol() != Some(PROTOCOL),
+        outdated,
+        older: installed && !outdated && installed_revision() < REVISION,
         running: user_sid().is_ok_and(|sid| pipe_exists(&pipe_name(&sid))),
         not_needed: is_elevated(),
     }

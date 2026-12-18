@@ -1,7 +1,7 @@
 //! The real `HdrCastInput` program, started the way the service starts it minus the service (`serve --user ...
-//! --stop-event ...`): it listens on the user's pipe until the event asks it to leave. Ignored by default because
-//! the program writes its log under C:\ProgramData\HdrCast, and because it needs the pipe to be free (no input
-//! service running for this user at the moment).
+//! --stop-event ...`): it listens on the user's pipe until the event asks it to leave. The tests that start it are
+//! ignored by default because the program writes its log under C:\ProgramData\HdrCast, and because it needs the pipe
+//! to be free (no input service running for this user at the moment).
 //!
 //!     cargo test -p hdrcast-control --test input_program -- --ignored
 
@@ -10,7 +10,7 @@
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use hdrcast_control::elevated::{pipe_name, setup, status};
+use hdrcast_control::elevated::{pipe_name, revision_of, setup, status, REVISION};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Threading::{CreateEventW, SetEvent};
@@ -21,6 +21,14 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
         assert!(Instant::now() < deadline, "gave up waiting for {what}");
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+/// The app reads the installed program's revision from its file (`elevated::revision_of`): the program built here
+/// has to carry the mark of this one.
+#[test]
+fn the_programs_file_says_which_revision_it_is() {
+    let file = std::fs::read(env!("CARGO_BIN_EXE_HdrCastInput")).unwrap();
+    assert_eq!(revision_of(&file), REVISION);
 }
 
 #[test]

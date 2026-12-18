@@ -210,7 +210,9 @@ you cannot connect again for a minute; from 0.3.17 on the sharer confirms first,
   for using a computer. There is no relative mouse yet (games that capture the mouse do not work).
 - A sharing Mac needs HdrCast allowed under System Settings → Privacy & Security → Accessibility. On Windows, windows of
   programs that run as administrator ignore the injected input; switch on **Settings → Control programs that run as
-  administrator** on the sharing PC (Windows asks for permission once, see the [FAQ](docs/faq.md)).
+  administrator** on the sharing PC (Windows asks for permission once, see the [FAQ](docs/faq.md)). A Mac's `Caps Lock`
+  reaches them from 0.3.18 on, once that service has been set up by 0.3.18 or later: an older one gets everything else,
+  and Settings offers to set it up again.
 - A sharer on 0.2.4 offers no remote control; a sharer on 0.3.0 has no device codes and no Online, and uses its own
   *Off / Ask Me / Allow* setting.
 

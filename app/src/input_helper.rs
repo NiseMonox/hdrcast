@@ -18,6 +18,8 @@ pub fn view() -> Value {
         "supported": status.supported,
         "installed": status.installed,
         "outdated": status.outdated,
+        // set up by an older HdrCast: used, but the viewer's Caps Lock does not reach administrators' windows
+        "older": status.older,
         "running": status.running,
         // HdrCast runs as administrator itself
         "notNeeded": status.not_needed,
