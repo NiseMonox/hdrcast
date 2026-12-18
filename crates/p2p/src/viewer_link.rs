@@ -222,6 +222,15 @@ impl ViewerLink {
         self.inner.report();
     }
 
+    /// [`ViewerLink::end_session`], the BYE telling the host this viewer is not coming back
+    /// ([`control_packet::BYE_FOR_GOOD`](crate::control_packet::BYE_FOR_GOOD)).
+    pub fn end_session_for_good(&self, reason: &str) {
+        if let Some(session) = self.inner.session() {
+            self.inner.core.send_all(&session.close_for_good(reason, mono_clock::now_us()));
+        }
+        self.inner.report();
+    }
+
     /// Who gets what the host sends on the side channel (docs/design.md §8.9). Replaces the previous handler.
     pub fn set_side_handler(&self, handler: ViewerSideHandler) {
         *lock(&self.inner.side_handler) = Some(handler);

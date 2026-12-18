@@ -24,6 +24,9 @@ pub enum PeerRole {
 pub const LENGTH: usize = 58;
 pub const MAC_OFFSET: usize = 42;
 pub const MAC_LENGTH: usize = 16;
+/// In a BYE's echo field: the side that sent it is not coming back (0.3.17 on; a viewer that stopped watching, not one
+/// that joins again with a new delay). Older ones send 0 and never read it; the MAC covers it.
+pub const BYE_FOR_GOOD: u64 = 1;
 const MAGIC: &[u8; 8] = b"HDRCP2P1";
 const SID_OFFSET: usize = 10;
 const TS_OFFSET: usize = 26;
@@ -73,7 +76,7 @@ pub fn ts_of(datagram: &[u8]) -> u64 {
     read_u64(datagram, TS_OFFSET)
 }
 
-/// PUNCH_ACK: the `ts` of the PUNCH it answers; otherwise 0.
+/// PUNCH_ACK: the `ts` of the PUNCH it answers; BYE: [`BYE_FOR_GOOD`] or 0; otherwise 0.
 pub fn echo_of(datagram: &[u8]) -> u64 {
     read_u64(datagram, ECHO_OFFSET)
 }

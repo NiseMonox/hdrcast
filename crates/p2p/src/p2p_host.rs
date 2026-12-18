@@ -26,7 +26,7 @@ use crate::host_link::{HostLink, HostSessionInfo, HostSideHandler};
 use crate::srt_monitor::SrtStats;
 use crate::link_base::{LinkAddresses, SOURCE_ECHO, SOURCE_ROUTER};
 use crate::p2p_diagnostics;
-use crate::peer_session::LinkState;
+use crate::peer_session::{LinkState, ENDED_FOR_GOOD};
 use crate::remux_child::RemuxChild;
 use crate::signaling_client::{SignalingClient, SignalingError};
 use crate::ts_fan_out::TsFanOut;
@@ -202,6 +202,19 @@ pub struct ViewerInfo {
     pub queue_clears: u32,
 }
 
+/// A viewer whose session ended, as [`P2pHost::take_departures`] hands it over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Departure {
+    pub sid: String,
+    /// The viewer is not coming back: its BYE said so ([`ENDED_FOR_GOOD`], 0.3.17 on), or this host disconnected
+    /// it ([`P2pHost::kick`]). False when it may well be back soon: it joins again (with a new delay, say), its path
+    /// broke or never came up, or it is older and its BYE cannot say; and when this host stopped, keeping nothing.
+    pub for_good: bool,
+}
+
+/// Departures kept for [`P2pHost::take_departures`] at most (the oldest go first).
+const MAX_DEPARTURES: usize = 64;
+
 pub struct P2pHost {
     inner: Arc<Inner>,
 }
@@ -213,6 +226,8 @@ struct Viewer {
     info: Mutex<ViewerInfo>,
     child: Mutex<ChildSlot>,
     ended: AtomicBool,
+    /// This host disconnected it ([`P2pHost::kick`]).
+    kicked: AtomicBool,
     /// Its SRT stream has started (see [`StreamEvent`]).
     streaming: AtomicBool,
     /// The remote-control key agreed with this viewer's device; `None` = the group-derived one.
@@ -320,6 +335,8 @@ struct State {
     pending: HashMap<String, PendingJoin>,
     seen_sids: HashMap<String, Instant>,
     status: String,
+    /// Viewers whose session ended since [`P2pHost::take_departures`] was called last.
+    departures: VecDeque<Departure>,
 }
 
 impl State {
@@ -379,6 +396,7 @@ impl P2pHost {
                     pending: HashMap::new(),
                     seen_sids: HashMap::new(),
                     status: "Starting".to_string(),
+                    departures: VecDeque::new(),
                 }),
                 cancel: CancelToken::new(),
                 started: AtomicBool::new(false),
@@ -453,6 +471,11 @@ impl P2pHost {
         self.inner.viewers()
     }
 
+    /// The viewers whose session ended since the last call, oldest first, and whether they are gone for good.
+    pub fn take_departures(&self) -> Vec<Departure> {
+        lock(&self.inner.state).departures.drain(..).collect()
+    }
+
     /// Upload this stream needs right now: bitrate × viewers × (1 + each viewer's SRT overhead).
     pub fn upload_mbps(&self) -> f64 {
         let bitrate = self.inner.bitrate_bps() as f64 / 1e6;
@@ -505,14 +528,23 @@ impl P2pHost {
 
     /// Refuses a waiting join (`reason`: one of the `JoinAnswer::REASON_*`). False when it was no longer waiting.
     pub fn refuse(&self, sid: &str, reason: &str) -> bool {
+        self.refuse_for(sid, reason, 0)
+    }
+
+    /// [`P2pHost::refuse`], telling the viewer it may ask again in `wait_s` seconds (0: not said). Viewers before
+    /// 0.3.17 do not read it.
+    pub fn refuse_for(&self, sid: &str, reason: &str, wait_s: u32) -> bool {
         let Some(pending) = lock(&self.inner.state).pending.remove(sid) else { return false };
         let exchange = pending.device.as_ref().map_or("", |d| d.exchange.as_str()).to_string();
-        self.inner.answer(sid, false, reason, &exchange, None);
+        self.inner.answer_waiting(sid, false, reason, wait_s, &exchange, None);
         true
     }
 
     /// Ends one viewer's session (BYE): "disconnect" in the viewer list.
     pub fn kick(&self, sid: &str, reason: &str) {
+        if let Some(viewer) = lock(&self.inner.state).viewers.get(sid) {
+            viewer.kicked.store(true, Ordering::Release);
+        }
         if let Some(network) = self.inner.network() {
             network.link.remove_session(sid, reason);
         }
@@ -1189,6 +1221,7 @@ impl Inner {
             }),
             child: Mutex::new(ChildSlot::default()),
             ended: AtomicBool::new(false),
+            kicked: AtomicBool::new(false),
             streaming: AtomicBool::new(false),
             control_key,
         });
@@ -1216,7 +1249,7 @@ impl Inner {
             network
         };
         let Some(network) = network else {
-            self.end_viewer(&viewer, "the host stopped");
+            self.end_viewer(&viewer, "the host stopped", false);
             return Err("the host is not running".to_string());
         };
         let link = &network.link;
@@ -1227,7 +1260,7 @@ impl Inner {
         if let Err(e) = added {
             // no local socket for this viewer: the C# apps would have crashed here; refuse the one viewer instead
             (self.log)(&format!("[p2p] cannot open a local socket for {}: {e}", join.name));
-            self.end_viewer(&viewer, "the host could not serve this viewer");
+            self.end_viewer(&viewer, "the host could not serve this viewer", false);
             self.answer(&join.session_id, false, JoinAnswer::REASON_BUSY, &viewer_exchange, None);
             self.changed.raise();
             return Err(format!("cannot open a local socket for this viewer: {e}"));
@@ -1235,7 +1268,7 @@ impl Inner {
         if self.stopped.load(Ordering::Acquire) {
             // stop() may already have drained the link while add_session was opening the local socket.
             link.remove_session(&viewer.sid, "the host stopped");
-            self.end_viewer(&viewer, "the host stopped");
+            self.end_viewer(&viewer, "the host stopped", false);
             return Err("the host is not running".to_string());
         }
         if join.low_latency {
@@ -1382,10 +1415,13 @@ impl Inner {
                     if info.path_learned { " (a port their router picked for this PC, not the advertised one: it changes ports per destination)" } else { "" }
                 ));
             }
-            LinkState::Closed => self.end_viewer(&viewer, &info.reason),
+            LinkState::Closed => {
+                let for_good = info.reason == ENDED_FOR_GOOD || viewer.kicked.load(Ordering::Acquire);
+                self.end_viewer(&viewer, &info.reason, for_good);
+            }
             LinkState::Failed => {
                 let reason = format!("could not connect: {}{}; {}", info.reason, self.explain_failure(&viewer, &info.reason), info.punch);
-                self.end_viewer(&viewer, &reason);
+                self.end_viewer(&viewer, &reason, false);
                 if self.o.discover_public_ipv4 && info.reason == "no candidate answered"
                     && viewer.candidates.iter().any(|s| s.parse::<SocketAddr>().is_ok_and(|addr| addr.is_ipv4()))
                 {
@@ -1440,12 +1476,20 @@ impl Inner {
         }
     }
 
-    fn end_viewer(&self, viewer: &Arc<Viewer>, reason: &str) {
+    /// `for_good`: the viewer is not coming back ([`Departure::for_good`]).
+    fn end_viewer(&self, viewer: &Arc<Viewer>, reason: &str, for_good: bool) {
         if viewer.ended.swap(true, Ordering::AcqRel) {
             return;
         }
         let child = lock(&viewer.child).child.take();
-        lock(&self.state).viewers.remove(&viewer.sid);
+        {
+            let mut state = lock(&self.state);
+            state.viewers.remove(&viewer.sid);
+            if state.departures.len() >= MAX_DEPARTURES {
+                state.departures.pop_front();
+            }
+            state.departures.push_back(Departure { sid: viewer.sid.clone(), for_good });
+        }
         if let Some(fan) = self.fan.get() {
             fan.remove_sink(&viewer.sid);
         }
@@ -1459,6 +1503,11 @@ impl Inner {
     /// Puts the answer for session `sid`, signed with this computer's device key when it has one.
     /// `viewer_exchange` is the exchange key of the join ("" when it had none); `exchange` is ours, when agreed.
     fn answer(&self, sid: &str, ok: bool, reason: &str, viewer_exchange: &str, exchange: Option<&Exchange>) {
+        self.answer_waiting(sid, ok, reason, 0, viewer_exchange, exchange);
+    }
+
+    /// [`Inner::answer`], with a refusal telling the viewer to ask again in `wait_s` seconds (0: not said).
+    fn answer_waiting(&self, sid: &str, ok: bool, reason: &str, wait_s: u32, viewer_exchange: &str, exchange: Option<&Exchange>) {
         let (Some(keys), Some(signal)) = (self.keys.get(), self.signal.get()) else { return };
         let mut answer = JoinAnswer {
             session_id: sid.to_string(),
@@ -1467,6 +1516,7 @@ impl Inner {
             time_ms: now_ms(),
             candidates: if ok { self.link_candidates() } else { Vec::new() },
             device: None,
+            wait_s,
         };
         if let Some(device) = &self.o.device {
             device::sign_answer(device, exchange, &self.o.group.group_id, viewer_exchange, &mut answer);

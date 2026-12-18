@@ -1119,9 +1119,12 @@ fn on_join(app: &Arc<AppState>, session: &Arc<Session>, ticket: JoinTicket) {
     let recently = |map: &Mutex<HashMap<String, Instant>>, within: Duration| {
         map.lock().unwrap().get(&who.id).is_some_and(|at| at.elapsed() < within)
     };
-    if recently(&session.disconnected, DISCONNECTED_FOR) {
-        app.log(&format!("[app] {} was disconnected a moment ago: refused", who.name));
-        session.host.refuse(&ticket.sid, JoinAnswer::REASON_DENIED);
+    // a viewer disconnected a moment ago is told how long it stays out (0.3.17 on)
+    let disconnected_at = session.disconnected.lock().unwrap().get(&who.id).copied();
+    if let Some(left) = disconnected_at.and_then(|at| DISCONNECTED_FOR.checked_sub(at.elapsed())).filter(|left| !left.is_zero()) {
+        let wait_s = u32::try_from(left.as_millis().div_ceil(1000)).unwrap_or(u32::MAX);
+        app.log(&format!("[app] {} was disconnected a moment ago: refused, {wait_s} s to go", who.name));
+        session.host.refuse_for(&ticket.sid, JoinAnswer::REASON_DENIED, wait_s);
         return;
     }
     let verdict = match rule.connect {
@@ -1454,8 +1457,15 @@ pub fn housekeeping(app: &Arc<AppState>) {
     session.keyframes.keep_only(&sids);
     session.bitrate.keep_only(&sids);
     control_mode_housekeeping(app, &session, &viewers);
-    // a virtual display goes a while after its viewer stopped controlling this computer, at once when they are
-    // switched off (§9.4)
+    // a virtual display goes a while after its viewer stopped controlling this computer, their path broke or they
+    // join again (a new delay); at once when they stopped watching (0.3.17 viewers say so) or were disconnected, or
+    // when virtual displays are switched off (§9.4)
+    for departure in session.host.take_departures().into_iter().filter(|d| d.for_good) {
+        let owner = session.admitted.lock().unwrap().get(&departure.sid).map(|a| a.who.id.clone());
+        if let Some(owner) = owner {
+            app.virtual_displays.owner_left(&owner);
+        }
+    }
     let in_control: Vec<String> = session
         .admitted
         .lock()

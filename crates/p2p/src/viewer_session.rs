@@ -353,8 +353,15 @@ impl ViewerSession {
     }
 
     /// Ends the session (BYE to the host), closes the sockets, removes the router forward. Also done when dropped.
+    /// For joining again (with a new delay, say): the host may keep what it holds for this viewer a while.
     pub fn stop(&self) {
-        self.inner.stop();
+        self.inner.stop(false);
+    }
+
+    /// [`ViewerSession::stop`], the BYE telling the host this viewer is not coming back (0.3.17 on): the host frees
+    /// what it kept for it, such as a virtual display, at once rather than a while later.
+    pub fn leave(&self) {
+        self.inner.stop(true);
     }
 }
 
@@ -588,6 +595,10 @@ impl Inner {
                 return Ok(match answer.reason.as_str() {
                     JoinAnswer::REASON_FULL => Attempt::Retry(format!("{} is full", record.name)),
                     JoinAnswer::REASON_STOPPED => Attempt::Retry(format!("{} is stopping", record.name)),
+                    JoinAnswer::REASON_DENIED if answer.wait_s > 0 => Attempt::Refused(format!(
+                        "{} disconnected you a moment ago: you can connect again in {} s",
+                        record.name, answer.wait_s
+                    )),
                     JoinAnswer::REASON_DENIED => Attempt::Refused(format!("{} did not let you in", record.name)),
                     JoinAnswer::REASON_TIMEOUT => Attempt::Refused(format!("Nobody at {} answered your request", record.name)),
                     _ => Attempt::Retry(format!("{} could not take another viewer", record.name)),
@@ -755,7 +766,7 @@ impl Inner {
         }
     }
 
-    fn stop(&self) {
+    fn stop(&self, for_good: bool) {
         if self.cancel.is_cancelled() {
             return;
         }
@@ -764,6 +775,10 @@ impl Inner {
             thread.join(Duration::from_millis(3000));
         }
         if let Some(link) = self.link.get() {
+            // after the thread: it would take its own BYE for a broken path and join again
+            if for_good {
+                link.end_session_for_good("the viewer left");
+            }
             link.dispose();
         }
         if let Some(router) = self.router.get() {

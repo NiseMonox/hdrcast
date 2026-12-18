@@ -423,7 +423,8 @@ function Viewers({ share }) {
   const p2p = share.p2p;
   const viewers = p2p?.viewers || [];
   const control = (sid, allow) => invoke('control_set', { sid, allow }).catch((e) => toast(String(e), { kind: 'warn' }));
-  const kick = (sid) => invoke('share_kick', { sid }).catch((e) => toast(String(e), { kind: 'warn' }));
+  // asked first: a viewer disconnected stays out for a minute, and the button sits next to Take Back
+  const kick = (v) => openSheet('kick', { sid: v.sid, name: v.name, inControl: v.control === 'granted' });
   // live, and everyone who watched has left: the broadcast ends when this runs out (the switch under Viewers)
   const ending = share.mode === 'live' && share.endsInSec != null;
   return html`
@@ -467,10 +468,26 @@ function Viewers({ share }) {
                 <button class="btn small" onClick=${() => control(v.sid, false)}>${t('control.deny')}</button>
                 <button class="btn small primary" onClick=${() => control(v.sid, true)}>${t('control.grant')}</button>`}
               ${v.control === 'granted' && html`<button class="btn small danger" onClick=${() => control(v.sid, false)}>${t('control.revoke')}</button>`}
-              <button class="btn small plain" title=${t('share.disconnect')} onClick=${() => kick(v.sid)}>${t('share.disconnect')}</button>
+              <button class="btn small plain" title=${t('share.disconnect')} onClick=${() => kick(v)}>${t('share.disconnect')}</button>
             </div>
           </div>`)}
     </div>`;
+}
+
+export function KickSheet({ sid, name, inControl }) {
+  const kick = () => {
+    closeSheet();
+    invoke('share_kick', { sid }).catch((e) => toast(String(e), { kind: 'warn' }));
+  };
+  return html`<${Sheet} onClose=${closeSheet}>
+    <div class="sicon"><${Icon} name="people" /></div>
+    <h2>${t('kick.title', { name })}</h2>
+    <p class="stext">${t('kick.text')}${inControl && html` ${t('kick.inControl')}`}</p>
+    <div class="sheet-actions">
+      <button class="btn" onClick=${closeSheet}>${t('common.cancel')}</button>
+      <button class="btn primary" onClick=${kick}>${t('share.disconnect')}</button>
+    </div>
+  <//>`;
 }
 
 // ------------------------------------------------------------------------------------------- who can connect

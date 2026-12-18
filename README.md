@@ -185,7 +185,7 @@ window sends your mouse and keyboard to their computer (`Ctrl + Alt + Enter`, fu
 the overlay, stay with your player).
 **Just Watch** hands control back, **Take Control** takes it again. Where the sharer set Ask Me, click **Request Control**
 and wait for them to allow it. The sharer can **Take Back** control or **Disconnect** you at any time (after a disconnect
-you cannot connect again for a minute).
+you cannot connect again for a minute; from 0.3.17 on the sharer confirms first, and you are told how long is left).
 
 - On a Mac, `Command` acts as `Ctrl` on a Windows sharer and `Control` as the Windows key (`Command + C` copies), as with
   Parsec's *Swap Command and Ctrl*; `Option` is `Alt` (0.3.9 on both sides; an older sharer takes `Command` as the Windows
@@ -241,11 +241,13 @@ round, for using the other computer: nothing is buffered and nothing is sent twi
   The sharer switches it on under **Share → Control Mode → Virtual display** (off by default, as it rearranges the
   displays) and needs the SudoVDA driver (SudoMaker's, which Apollo installs). The viewer's switch is under **Watch →
   Connection** in control mode (on by default); the overlay's display list has a **Virtual display** button too. It goes
-  15 s after you stop controlling, when you pick another display, or when the sharer stops sharing, and the displays
-  are as they were. One viewer at a time; not while another program's virtual display is on (Vibepollo streaming, say).
-  Windows on the sharer's other displays are out of your reach: a window-moving tool on the sharer that recognises
-  SudoVDA displays (EDID maker code SMK) can bring them over. Tried on one PC (sharer and viewer on the same Windows machine), not yet from a Mac
-  ([docs/macos-checklist.md](docs/macos-checklist.md) step 22).
+  when you stop watching or the sharer disconnects you (from 0.3.17 on, on both sides; before, 15 s later), 15 s after
+  you stop controlling or lose the connection (back sooner, you get the same one; changing the delay keeps it too),
+  when you pick another display, or when the sharer stops sharing, and the displays are as they were. One viewer at a time;
+  not while another program's virtual display is on (Vibepollo streaming, say). Windows on the sharer's other displays
+  are out of your reach: a window-moving tool on the sharer that recognises SudoVDA displays (EDID maker code SMK) can
+  bring them over, and windows of programs run as administrator only when the tool runs as administrator too. Tried
+  from a Mac and on one PC ([docs/windows-checklist.md](docs/windows-checklist.md) steps 25 and 26).
 - **Measured** (one PC, screen to screen, docs/design.md §11.5): 1080p at 120 fps 14.5 ms (median), with packets lost
   15.1 ms; 4K HDR at 120 fps 21.3 ms. Over a real network add the one-way delay.
 - **Best on a LAN or a short, clean path.** On a lossy line (across the border into China, say) it freezes more often:

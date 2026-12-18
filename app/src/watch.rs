@@ -379,7 +379,7 @@ impl Session {
 }
 
 pub fn stop(app: &AppState) {
-    if end(app) {
+    if end(app, true) {
         overlay::close(app);
         app.watch.muted.store(false, Ordering::SeqCst);
         app.log("[app] stopped watching");
@@ -387,7 +387,9 @@ pub fn stop(app: &AppState) {
 }
 
 /// Ends the session, if there is one (true).
-fn end(app: &AppState) -> bool {
+/// `for_good`: the host is told this viewer is not coming back (it frees a virtual display at once), unlike when
+/// joining again with a new delay.
+fn end(app: &AppState, for_good: bool) -> bool {
     let Some(session) = app.watch.session.lock().unwrap().take() else { return false };
     if let Some(control) = &session.control {
         control.stop();
@@ -402,7 +404,11 @@ fn end(app: &AppState) -> bool {
     session.runner.on_player_message(None);
     session.runner.set_stdin_feed(None);
     session.runner.stop();
-    session.viewer.stop();
+    if for_good {
+        session.viewer.leave();
+    } else {
+        session.viewer.stop();
+    }
     true
 }
 
@@ -418,7 +424,7 @@ pub fn rejoin(app: &Arc<AppState>) -> Result<(), Vec<String>> {
     }
     let host_id = session.host_id.clone();
     drop(session);
-    end(app);
+    end(app, false);
     app.log("[app] joining again with the new delay");
     let result = start(app, &host_id);
     if result.is_err() {

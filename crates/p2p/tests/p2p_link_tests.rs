@@ -14,7 +14,7 @@ use hdrcast_core::endpoint;
 use hdrcast_core::group::keys;
 use hdrcast_p2p::control_packet::{self, ControlType, PeerRole};
 use hdrcast_p2p::local_addresses::{self, AddressCandidate};
-use hdrcast_p2p::peer_session::{PUNCH_DEADLINE_US, SILENCE_TIMEOUT_US};
+use hdrcast_p2p::peer_session::{ENDED_FOR_GOOD, PUNCH_DEADLINE_US, SILENCE_TIMEOUT_US};
 use hdrcast_p2p::{echo_protocol, HostLink, HostSessionInfo, LinkAddresses, LinkState, Outgoing, PeerSession, ViewerLink};
 
 use common::{hex, loopback, loopback_v4, random_keys, round_trip, unhex, vectors, wait_for, EchoChild, StatefulFirewall};
@@ -260,6 +260,27 @@ fn bye_closes_the_other_side() {
     assert_eq!(host.state(), LinkState::Closed);
     assert_eq!(host.reason(), "stop");
     assert_eq!(viewer.reason(), "the other side ended the session");
+    assert!(byes.iter().all(|o| control_packet::echo_of(&o.data) == 0), "a plain BYE says nothing more, as before 0.3.17");
+}
+
+#[test]
+fn a_bye_for_good_says_so_and_is_still_a_bye() {
+    let (host, viewer) = pair(0);
+    let mut net = Net::default();
+    let now = run(&host, &viewer, &mut net, 0, 2_000_000, both_connected(&host, &viewer));
+    let byes: Vec<Outgoing> = viewer.close_for_good("the viewer left", now);
+    let to_host: Vec<&Outgoing> = byes.iter().filter(|o| o.to == h6()).collect();
+    assert_eq!(to_host.len(), 3, "sent three times like any BYE");
+    for bye in to_host {
+        // what an older host reads: a BYE, authentic (the MAC covers the echo field)
+        assert_eq!(control_packet::type_of(&bye.data), Some(ControlType::Bye));
+        assert_eq!(control_packet::echo_of(&bye.data), control_packet::BYE_FOR_GOOD);
+        host.on_control(&bye.data, v6(), now);
+    }
+    assert_eq!((host.state(), viewer.state()), (LinkState::Closed, LinkState::Closed));
+    assert_eq!(host.reason(), ENDED_FOR_GOOD);
+    assert_eq!(viewer.reason(), "the viewer left");
+    assert!(viewer.close_for_good("again", now).is_empty(), "once over, nothing more is sent");
 }
 
 #[test]

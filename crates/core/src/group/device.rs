@@ -381,6 +381,7 @@ mod tests {
             reason: String::new(),
             candidates: vec!["[2400::2]:6000".to_string()],
             device: None,
+            wait_s: 0,
         };
         sign_answer(&host_device, Some(&host_exchange), &gid, viewer_exchange.public_key(), &mut answer);
         let read = JoinAnswer::from_payload(&answer.to_payload(), &sid).unwrap();
@@ -416,6 +417,12 @@ mod tests {
         assert!(verify_answer(&gid, host_device.public_key(), viewer_exchange.public_key(), &read));
         let changed = JoinAnswer { ok: true, ..read.clone() };
         assert!(!verify_answer(&gid, host_device.public_key(), viewer_exchange.public_key(), &changed));
+        // how long to wait is outside what the device signs (0.3.17 on): a refusal that says it still holds
+        let mut waiting = JoinAnswer { session_id: sid.clone(), time_ms: 9, ok: false, reason: JoinAnswer::REASON_DENIED.into(), wait_s: 30, ..JoinAnswer::default() };
+        sign_answer(&host_device, None, &gid, viewer_exchange.public_key(), &mut waiting);
+        let read = JoinAnswer::from_payload(&waiting.to_payload(), &sid).unwrap();
+        assert_eq!(read.wait_s, 30);
+        assert!(verify_answer(&gid, host_device.public_key(), viewer_exchange.public_key(), &read));
     }
 
     #[test]
