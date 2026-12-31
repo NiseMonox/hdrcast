@@ -10,6 +10,7 @@
 
 mod common;
 
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -583,7 +584,7 @@ fn without_a_signaling_server_both_sides_say_so_keep_trying_and_stop_promptly() 
 
 // ---- public IPv4 mappings and ports forwarded by hand (docs/network.md §1.1) --------------------------------
 
-/// Stands in for the signaling server's UDP echo on loopback. The mapping may change while the host runs.
+/// Stands in for the signaling server's UDP echo on loopback. What it says may change while the host runs.
 struct EchoSaying {
     port: u16,
     seen: Arc<Mutex<SocketAddr>>,
@@ -593,6 +594,16 @@ struct EchoSaying {
 
 impl EchoSaying {
     fn start(seen: SocketAddr) -> EchoSaying {
+        EchoSaying::run(seen, false)
+    }
+
+    /// What somebody behind a router that changes ports hears: each of their sockets keeps the number it got, and a new
+    /// one gets the next (`seen`).
+    fn counting(seen: SocketAddr) -> EchoSaying {
+        EchoSaying::run(seen, true)
+    }
+
+    fn run(seen: SocketAddr, counting: bool) -> EchoSaying {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         // polled, not read with a timeout: on Windows a datagram arriving as a receive timeout expires is lost
         socket.set_nonblocking(true).unwrap();
@@ -603,6 +614,7 @@ impl EchoSaying {
         let mapping = seen.clone();
         let thread = thread::spawn(move || {
             let mut buffer = [0u8; 512];
+            let mut given: HashMap<SocketAddr, SocketAddr> = HashMap::new();
             while !stopping.load(Ordering::SeqCst) {
                 let Ok((n, from)) = socket.recv_from(&mut buffer) else {
                     thread::sleep(Duration::from_millis(2));
@@ -611,7 +623,15 @@ impl EchoSaying {
                 let request = &buffer[..n];
                 if request.len() == 8 + echo_protocol::NONCE_LENGTH && request.starts_with(b"HDRCECHO") {
                     let nonce: [u8; echo_protocol::NONCE_LENGTH] = request[8..].try_into().unwrap();
-                    let _ = socket.send_to(&echo_protocol::build_reply(&nonce, *mapping.lock().unwrap()), from);
+                    let mut says = mapping.lock().unwrap();
+                    let mut mapped = *says;
+                    if counting {
+                        mapped = *given.entry(from).or_insert(mapped);
+                        if mapped == *says {
+                            says.set_port(mapped.port() + 1);
+                        }
+                    }
+                    let _ = socket.send_to(&echo_protocol::build_reply(&nonce, mapped), from);
                 }
             }
         });
@@ -839,6 +859,328 @@ fn a_port_forwarded_by_hand_is_used_without_asking_the_router_and_advertised_on_
     fourth.start().unwrap();
     assert_eq!(fourth.forwarded_port(), Some(port), "{}", dump(&log));
     fourth.stop();
+}
+
+#[test]
+fn watching_and_sharing_use_the_port_forwarded_by_hand_together() {
+    let Some(server) = SignalServer::try_start("watching_and_sharing_use_the_port_forwarded_by_hand_together") else { return };
+    let router = FakeRouter::new(); // never the real router
+    let echo = EchoSaying::start("203.0.113.7:40000".parse().unwrap());
+    let port = common::free_udp_port();
+    let log: Log = Arc::new(Mutex::new(Vec::new()));
+    let me = new_group(&server, "me");
+    let friend = GroupConfig::default().normalize().adopt(&me.to_invite().unwrap(), "friend");
+    // `fixed`: 0 for the friend's PC
+    let share = |who: &GroupConfig, fixed: u16| {
+        let host = P2pHost::new(
+            P2pHostOptions {
+                group: who.clone(),
+                addresses: Some(loopback_v4()),
+                echo_port: echo.port,
+                map_router_port: fixed != 0,
+                router_mapping: Some(router.options()),
+                fixed_ipv4_port: fixed,
+                offer_low_latency: Some(Arc::new(|| true)), // real UDP sessions with no encoder or ffmpeg
+                ..P2pHostOptions::default()
+            },
+            Box::new(SwitchableStream::new()),
+            logger(&log),
+        );
+        host.start().unwrap();
+        assert!(wait_for(|| host.status().starts_with("Live"), 8000), "{}\n{}", host.status(), dump(&log));
+        host
+    };
+    let watch = |who: &GroupConfig, whom: &GroupConfig, fixed: u16| {
+        let viewer = ViewerSession::new(
+            ViewerSessionOptions {
+                group: who.clone(),
+                host_id: whom.peer_id.clone(),
+                addresses: Some(loopback_v4()),
+                echo_port: echo.port,
+                map_router_port: fixed != 0,
+                router_mapping: Some(router.options()),
+                fixed_ipv4_port: fixed,
+                request_low_latency: true,
+                ..ViewerSessionOptions::default()
+            },
+            logger(&log),
+        );
+        viewer.start().unwrap();
+        viewer
+    };
+    let connected = |viewer: &ViewerSession| wait_for(|| viewer.state() == ViewerSessionState::Connected, 20_000);
+    let port_in_use = || UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_err();
+
+    // only watching: from the forwarded port, which the host is told on the public address, and the router is not asked
+    let friends = share(&friend, 0);
+    let mine = watch(&me, &friend, port);
+    assert_eq!((mine.ipv4_port(), mine.forwarded_port()), (Some(port), Some(port)));
+    assert!(mine.router_mapping().is_none());
+    assert!(connected(&mine), "{}\n{}", mine.status(), dump(&log));
+    let named = format!("candidates 127.0.0.1:{port}, 203.0.113.7:40000, 203.0.113.7:{port})");
+    assert!(dump(&log).contains(&named), "{named}\n{}", dump(&log));
+
+    // sharing as well, on the same port
+    let shared = share(&me, port);
+    assert_eq!((shared.ipv4_port(), shared.forwarded_port()), (Some(port), Some(port)), "{}", dump(&log));
+    let theirs = watch(&friend, &me, 0);
+    assert!(connected(&theirs), "{}\n{}", theirs.status(), dump(&log));
+    assert!(theirs.path_description().contains(&format!("127.0.0.1:{port}")), "{}", theirs.path_description());
+
+    // sharing ends, watching goes on
+    shared.stop();
+    assert!(wait_for(|| theirs.state() != ViewerSessionState::Connected, 5000));
+    assert_eq!((mine.state(), friends.viewers().len()), (ViewerSessionState::Connected, 1), "{}", dump(&log));
+    assert!(port_in_use());
+    // sharing again, and now watching ends: sharing goes on
+    let shared = share(&me, port);
+    assert_eq!(shared.forwarded_port(), Some(port), "{}", dump(&log));
+    mine.leave();
+    assert!(connected(&theirs), "{}\n{}", theirs.status(), dump(&log));
+    assert!(port_in_use());
+    theirs.stop();
+    shared.stop();
+    assert!(!port_in_use(), "nobody is left");
+    assert_eq!(router.searches(), 0, "{:?}", router.calls());
+
+    // taken by another program: any free port, and the router is asked as usual
+    let squatter = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let mine = watch(&me, &friend, port);
+    let other = mine.ipv4_port().unwrap();
+    assert_ne!(other, port);
+    assert_eq!(mine.forwarded_port(), None);
+    assert!(connected(&mine), "{}\n{}", mine.status(), dump(&log));
+    assert!(wait_for(|| router.mapping(other).is_some(), 10_000), "{:?}\n{}", router.calls(), dump(&log));
+    assert!(dump(&log).contains(&format!("[p2p] fixed port: UDP {port} could not be used (")), "{}", dump(&log));
+    mine.stop();
+    assert!(router.mappings().is_empty(), "{:?}", router.mappings());
+    drop(squatter);
+    friends.stop();
+}
+
+#[test]
+fn a_host_whose_router_changes_ports_tells_who_joins_which_ones_come_next() {
+    let Some(server) = SignalServer::try_start("a_host_whose_router_changes_ports_tells_who_joins_which_ones_come_next") else { return };
+    let group = new_group(&server, "host");
+    let friend = GroupConfig::default().normalize().adopt(&group.to_invite().unwrap(), "friend");
+    let (keys, client) = (friend.keys().unwrap(), SignalingClient::for_group(&friend).unwrap());
+    let log: Log = Arc::new(Mutex::new(Vec::new()));
+    let echo = EchoSaying::counting("203.0.113.7:40000".parse().unwrap());
+    let host = P2pHost::new(
+        P2pHostOptions {
+            group: group.clone(),
+            addresses: Some(loopback_v4()),
+            echo_port: echo.port,
+            map_router_port: false,
+            max_viewers: 8,
+            offer_low_latency: Some(Arc::new(|| true)),
+            ..P2pHostOptions::default()
+        },
+        Box::new(SwitchableStream::new()),
+        logger(&log),
+    );
+    host.start().unwrap();
+    assert!(wait_for(|| host.candidates().len() == 2, 8000), "{}", dump(&log));
+    let lan = format!("127.0.0.1:{}", host.ipv4_port().unwrap());
+    let own = [lan.as_str(), "203.0.113.7:40000"];
+    assert_eq!(host.candidates(), own);
+    // somebody at `candidate` joins: what the answer tells them to punch towards
+    let join = |candidate: &str| {
+        let request = JoinRequest {
+            session_id: keys::new_id(),
+            viewer_id: friend.peer_id.clone(),
+            name: "friend".to_string(),
+            time_ms: now_ms(),
+            candidates: vec!["127.0.0.1:9".to_string(), candidate.to_string()],
+            low_latency: true,
+            ..JoinRequest::default()
+        };
+        let sid = &request.session_id;
+        let envelope = SignedEnvelope::seal(&keys, messages::KIND_JOIN, &friend.group_id, &group.peer_id, &request.to_payload());
+        client.post_join(&group.peer_id, &envelope, &never()).unwrap();
+        let answer = client
+            .wait_answer(sid, 10, &never())
+            .unwrap()
+            .and_then(|e| e.try_open(&keys, messages::KIND_ANSWER, &friend.group_id, sid))
+            .and_then(|p| JoinAnswer::from_payload(&p, sid))
+            .expect("answered");
+        assert!(answer.ok, "{}", answer.reason);
+        answer.candidates
+    };
+    let with = |ports: std::ops::RangeInclusive<u16>| own.iter().map(|c| c.to_string()).chain(ports.map(|p| format!("203.0.113.7:{p}"))).collect::<Vec<_>>();
+
+    // the host has been live for a while, and everybody else in its house was busy meanwhile
+    thread::sleep(Duration::from_millis(2100));
+    echo.seen.lock().unwrap().set_port(50000);
+    assert_eq!(join("198.51.100.9:6000"), with(50000..=50003), "{}", dump(&log));
+    assert_eq!(join("198.51.100.9:6001"), with(50001..=50004), "asked again for each: {}", dump(&log));
+    assert!(dump(&log).contains("this PC's router changes ports: friend is told to expect 203.0.113.7:50001, "), "{}", dump(&log));
+    // of no use to somebody who offers no public IPv4 address
+    assert_eq!(join("192.168.77.5:6000"), own);
+    // they are for that viewer only: everybody else goes on seeing the host's own
+    let live = client.get_live(&never()).unwrap();
+    assert_eq!((live.len(), &live[0].record.candidates[..]), (1, &own.map(String::from)[..]));
+    assert_eq!(host.candidates(), own);
+    // the echo has gone silent: the viewer gets its answer all the same
+    drop(echo);
+    assert_eq!(join("198.51.100.9:6002"), own);
+
+    // nobody is there: the log says who is without IPv6, and that the others are not reachable over IPv4
+    let why = "(could not connect: no candidate answered; neither side has IPv6, and they offered no public IPv4 address";
+    assert!(wait_for(|| dump(&log).contains(why), 20_000), "{}", dump(&log));
+    host.stop();
+}
+
+#[test]
+fn a_viewer_whose_router_changes_ports_names_the_next_ones_and_comes_back_from_another_port() {
+    const TEST: &str = "a_viewer_whose_router_changes_ports_names_the_next_ones_and_comes_back_from_another_port";
+    let Some(server) = SignalServer::try_start(TEST) else { return };
+    let group = new_group(&server, "host");
+    SignalingClient::for_group(&group).unwrap().register_group(&never()).unwrap();
+    let log: Log = Arc::new(Mutex::new(Vec::new()));
+    let (echo, hosts_echo) = (EchoSaying::counting("198.51.100.3:20833".parse().unwrap()), EchoSaying::start("203.0.113.7:40000".parse().unwrap()));
+    let viewer = ViewerSession::new(
+        ViewerSessionOptions {
+            group: GroupConfig::default().normalize().adopt(&group.to_invite().unwrap(), "viewer"),
+            host_id: group.peer_id.clone(),
+            addresses: Some(loopback_v4()),
+            echo_port: echo.port,
+            map_router_port: false,
+            request_low_latency: true,
+            ..ViewerSessionOptions::default()
+        },
+        logger(&log),
+    );
+    viewer.start().unwrap();
+    // it waits for the host to go live, and its router goes on giving out numbers
+    assert!(wait_for(|| viewer.status().starts_with("Not live right now"), 8000), "{}\n{}", viewer.status(), dump(&log));
+    thread::sleep(Duration::from_millis(2100));
+    echo.seen.lock().unwrap().set_port(30000);
+    let host = P2pHost::new(
+        P2pHostOptions {
+            group: group.clone(),
+            addresses: Some(loopback_v4()),
+            echo_port: hosts_echo.port,
+            map_router_port: false,
+            offer_low_latency: Some(Arc::new(|| true)),
+            ..P2pHostOptions::default()
+        },
+        Box::new(SwitchableStream::new()),
+        logger(&log),
+    );
+    host.start().unwrap();
+    let connected = || wait_for(|| viewer.state() == ViewerSessionState::Connected, 20_000);
+    assert!(connected(), "{}\n{}", viewer.status(), dump(&log));
+    let (first, player) = (viewer.ipv4_port().unwrap(), viewer.local_port());
+    let named = |own: &str, next: u16| {
+        let ports = (next..next + 4).map(|p| format!("198.51.100.3:{p}")).filter(|c| !own.ends_with(c.as_str())).collect::<Vec<_>>();
+        format!("candidates {own}, {})", ports.join(", "))
+    };
+    let expected = named(&format!("127.0.0.1:{first}, 198.51.100.3:20833"), 30000);
+    assert!(dump(&log).contains(&expected), "{expected}\n{}", dump(&log));
+
+    // the connection ends. Both routers still have the numbers they gave it, so it comes back as somebody new
+    host.kick(&viewer.sid().unwrap(), "test");
+    assert!(wait_for(|| viewer.state() != ViewerSessionState::Connected, 5000));
+    assert!(connected(), "{}\n{}", viewer.status(), dump(&log));
+    let second = viewer.ipv4_port().unwrap();
+    assert_ne!(second, first);
+    assert_eq!(viewer.local_port(), player, "the player stays where it is");
+    assert_eq!(dump(&log).matches("trying again from another UDP port").count(), 1, "not while it only waited: {}", dump(&log));
+    let expected = named(&format!("127.0.0.1:{second}, 198.51.100.3:30001"), 30001);
+    assert!(dump(&log).contains(&expected), "{expected}\n{}", dump(&log));
+    assert!(dump(&log).contains(&format!("[p2p] trying again from another UDP port: {first} -> {second}")), "{}", dump(&log));
+    viewer.stop();
+    host.stop();
+}
+
+#[test]
+fn a_viewer_that_found_no_way_in_tries_another_port_unless_its_router_lets_everybody_in() {
+    const TEST: &str = "a_viewer_that_found_no_way_in_tries_another_port_unless_its_router_lets_everybody_in";
+    let Some(server) = SignalServer::try_start(TEST) else { return };
+    /// One end of paths that stay dead: nothing from these ports gets in (`None`: from any).
+    struct DeadPaths {
+        echo: u16,
+        from: Mutex<Option<HashSet<u16>>>,
+    }
+    impl hdrcast_p2p::PacketFilter for DeadPaths {
+        fn on_outbound(&self, _: SocketAddr) {}
+        fn allow_inbound(&self, from: SocketAddr) -> bool {
+            from.port() == self.echo || self.from.lock().unwrap().as_ref().is_some_and(|dead| !dead.contains(&from.port()))
+        }
+    }
+    let echo = EchoSaying::start("203.0.113.7:40000".parse().unwrap());
+    let dead = || Arc::new(DeadPaths { echo: echo.port, from: Mutex::new(None) });
+    let paths = dead(); // from everybody, until the viewers' ports are known
+    let group = new_group(&server, "host");
+    let log: Log = Arc::new(Mutex::new(Vec::new()));
+    let host = P2pHost::new(
+        P2pHostOptions {
+            group: group.clone(),
+            addresses: Some(LinkAddresses { filter_v4: Some(paths.clone()), ..loopback_v4() }),
+            echo_port: echo.port,
+            map_router_port: false,
+            offer_low_latency: Some(Arc::new(|| true)),
+            ..P2pHostOptions::default()
+        },
+        Box::new(SwitchableStream::new()),
+        logger(&log),
+    );
+    host.start().unwrap();
+    assert!(wait_for(|| host.status().starts_with("Live"), 8000), "{}", dump(&log));
+    let watch = |name: &str, router: &FakeRouter, fixed_ipv4_port: u16, filter_v4: Option<Arc<dyn hdrcast_p2p::PacketFilter>>| {
+        let viewer = ViewerSession::new(
+            ViewerSessionOptions {
+                group: GroupConfig::default().normalize().adopt(&group.to_invite().unwrap(), name),
+                host_id: group.peer_id.clone(),
+                addresses: Some(LinkAddresses { filter_v4, ..loopback_v4() }),
+                echo_port: echo.port,
+                router_mapping: Some(router.options()),
+                fixed_ipv4_port,
+                request_low_latency: true,
+                ..ViewerSessionOptions::default()
+            },
+            logger(&log),
+        );
+        viewer.start().unwrap();
+        let ports = (viewer.ipv4_port().unwrap(), viewer.local_port());
+        (viewer, ports)
+    };
+    let (refusing, willing) = (FakeRouter::new(), FakeRouter::new());
+    refusing.refuse_add(|_| Some((606, "Action not authorized".to_string())));
+    let (closed, closed_ports) = watch("closed", &refusing, 0, None); // it hears the host, which does not hear it
+    let back = dead(); // the other two hear nothing either
+    let (open, open_ports) = watch("open", &willing, 0, Some(back.clone()));
+    let (fixed, fixed_ports) = watch("fixed", &refusing, common::free_udp_port(), Some(back.clone()));
+    *paths.from.lock().unwrap() = Some(HashSet::from([closed_ports.0, open_ports.0, fixed_ports.0]));
+    let ports = |viewer: &ViewerSession| (viewer.ipv4_port().unwrap(), viewer.local_port());
+    let connected = |viewer: &ViewerSession| wait_for(|| viewer.state() == ViewerSessionState::Connected, 30_000);
+
+    assert!(connected(&closed), "{}\n{}", closed.status(), dump(&log));
+    let next = ports(&closed);
+    assert!(next.0 != closed_ports.0 && next.1 == closed_ports.1, "{closed_ports:?} -> {next:?}");
+    let lines = dump(&log);
+    assert!(lines.contains(&format!("[p2p] trying again from another UDP port: {} -> {}", closed_ports.0, next.0)), "{lines}");
+    assert_eq!(lines.matches("trying again from another UDP port").count(), 1, "{lines}");
+    // the router was asked for both ports, one after the other
+    let asked = |port: u16| refusing.calls().iter().any(|call| call.starts_with("AddPortMapping") && call.contains(&port.to_string()));
+    assert!(asked(closed_ports.0) && wait_for(|| asked(next.0), 5000), "{:?}", refusing.calls());
+    assert!(!asked(fixed_ports.0), "{:?}", refusing.calls());
+
+    // these two are reached from everywhere, so another port would not help: they get in once their path works
+    let failed = |text: &str, tried: bool| lines.lines().filter(|line| line.contains(text) && line.contains(", other ports tried=32") == tried).count();
+    assert_eq!(failed("[p2p] could not reach host", true), 2, "they tried the ports after the host's as well: {lines}");
+    assert_eq!(failed("[p2p] could not reach host", false), 1, "a viewer that hears the host knows its port: {lines}");
+    assert_eq!(failed(" left (could not connect: ", true), 3, "and the host the ports after theirs: {lines}");
+    for blocked in [&paths, &back] {
+        *blocked.from.lock().unwrap() = Some(HashSet::new());
+    }
+    assert!(connected(&open) && connected(&fixed), "{}\n{}\n{}", open.status(), fixed.status(), dump(&log));
+    assert_eq!((ports(&open), ports(&fixed)), (open_ports, fixed_ports), "{}", dump(&log));
+    for viewer in [closed, open, fixed] {
+        viewer.stop();
+    }
+    host.stop();
 }
 
 #[test]

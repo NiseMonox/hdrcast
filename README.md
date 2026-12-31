@@ -268,7 +268,7 @@ The panel on the Watch page says what happened. The usual ones:
 | Message | What to do |
 |---|---|
 | This PC has no IPv6 internet connection | Turn IPv6 on in your router, or ask your ISP; test-ipv6.com shows the state. If it adds *the host offered no public IPv4 address*, IPv4 was never tried: tell whoever runs the signaling server that its UDP port 18651 is closed. |
-| … the host's PC only takes IPv4 from routers that keep ports … | Your router changes ports and the sharer's side is closed: ask them to click **Allow…** next to Firewall and to check that UPnP is on in their router (if their router's UPnP does not work: a port forwarded by hand, **Settings → Network → Fixed port**). Or turn IPv6 on. |
+| … the host's PC only takes IPv4 from routers that keep ports … | Your router changes ports and the sharer's side is closed. From 0.4.2 on HdrCast tries more ports by itself, so update both sides first. If that is not enough, ask them to click **Allow…** next to Firewall and to check that UPnP is on in their router (if their router's UPnP does not work: a port forwarded by hand, **Settings → Network → Fixed port**). Or turn IPv6 on. |
 | … although the host takes IPv4 from any port … | Something on your computer grabs UDP: a VPN, proxy or game accelerator (Clash TUN, UU, …). Turn it off, or let HdrCast bypass it. |
 | The host's PC has no IPv6 internet connection | The friend who shares needs IPv6 (same advice, their side). |
 | Neither side has IPv6 … | At least one of you needs IPv6; the rest of the message says why IPv4 did not work. |

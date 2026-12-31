@@ -24,6 +24,15 @@ pub fn looks_like_reply(datagram: &[u8]) -> bool {
     (datagram.len() == HEAD + 4 || datagram.len() == HEAD + 16) && datagram[..8] == MAGIC[..]
 }
 
+/// The number the request carried, as the reply repeats it: which request this answers. `None` unless
+/// [`looks_like_reply`].
+pub fn nonce_of(datagram: &[u8]) -> Option<[u8; NONCE_LENGTH]> {
+    if !looks_like_reply(datagram) {
+        return None;
+    }
+    datagram[8..8 + NONCE_LENGTH].try_into().ok()
+}
+
 /// The address the server saw, or `None` when the nonce or format does not match.
 pub fn parse_reply(datagram: &[u8], nonce: &[u8; NONCE_LENGTH]) -> Option<SocketAddr> {
     if !looks_like_reply(datagram) || !keys::fixed_time_eq(&datagram[8..8 + NONCE_LENGTH], nonce) {

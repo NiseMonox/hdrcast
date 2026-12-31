@@ -213,12 +213,13 @@ fn probe(ffprobe: &Path, local_port: u16, keys: &GroupKeys, latency_ms: u32, ent
     result
 }
 
-/// libx265 Main10 PQ at 320x180, MPEG-TS on stdout, in real time for `seconds`.
-fn encoder_command(ffmpeg: &Path, seconds: u32) -> Command {
+/// libx265 Main10 PQ at `size`, MPEG-TS on stdout, in real time for `seconds`.
+fn encoder_command(ffmpeg: &Path, size: &str, seconds: u32) -> Command {
     let mut command = Command::new(ffmpeg);
     command
-        .args(["-hide_banner", "-loglevel", "error", "-re", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30", "-t"])
-        .arg(seconds.to_string())
+        .args(["-hide_banner", "-loglevel", "error", "-re", "-f", "lavfi", "-i"])
+        .arg(format!("testsrc2=size={size}:rate=30"))
+        .args(["-t", &seconds.to_string()])
         .args(["-c:v", "libx265", "-pix_fmt", "yuv420p10le"])
         .args(["-x265-params", "keyint=30:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:log-level=error"])
         .args(["-f", "mpegts", "-mpegts_flags", "+resend_headers", "-muxdelay", "0", "-muxpreload", "0", "pipe:1"])
@@ -243,7 +244,7 @@ fn hdr10_hevc_reaches_several_viewers_through_punched_links() {
 
     let keys = random_keys();
     const LATENCY_MS: u32 = 300;
-    let mut encoder = common::KillOnDrop(encoder_command(&ffmpeg, 30).spawn().expect("the encoder starts"));
+    let mut encoder = common::KillOnDrop(encoder_command(&ffmpeg, "320x180", 30).spawn().expect("the encoder starts"));
     let encoder_out = encoder.0.stdout.take().unwrap();
 
     let (host_fw6, host_fw4) = (StatefulFirewall::new(), StatefulFirewall::new());
@@ -310,4 +311,59 @@ fn hdr10_hevc_reaches_several_viewers_through_punched_links() {
     fan.dispose();
     host.dispose();
     drop(encoder);
+}
+
+/// The real SRT of both ends, both ways between the same two addresses: each PC has one port for everything
+/// (docs/design.md §8.7), shares its own picture and watches the other's.
+#[test]
+fn two_pcs_stream_to_each_other_through_one_port_each() {
+    const TEST: &str = "two_pcs_stream_to_each_other_through_one_port_each";
+    let Some((ffmpeg, ffprobe)) = common::media_tools() else {
+        common::skip(TEST, "needs ffmpeg and ffprobe with libx265 (set HDRCAST_TOOLS to their directory)");
+        return;
+    };
+    const LATENCY_MS: u32 = 300;
+    let keys = random_keys();
+    struct Pc {
+        host: HostLink,
+        viewer: ViewerLink,
+        child: RemuxChild,
+        child_port: u16,
+        fan: TsFanOut,
+        _encoder: common::KillOnDrop,
+    }
+    let pc = |size: &str| -> Pc {
+        let addresses = LinkAddresses { ipv4_port: common::free_udp_port(), ..common::loopback_v4() };
+        let mut encoder = common::KillOnDrop(encoder_command(&ffmpeg, size, 30).spawn().expect("the encoder starts"));
+        let fan = TsFanOut::new(Box::new(encoder.0.stdout.take().unwrap()));
+        let child_port = RemuxChild::free_loopback_udp_port().unwrap();
+        let mut child = RemuxChild::new(&ffmpeg, &RemuxChild::build_listener_url(child_port, keys.srt_passphrase(), LATENCY_MS, 25, 1_000_000).unwrap(), None);
+        child.start().expect("the remux child starts");
+        fan.add_sink("the other", Box::new(child.input().unwrap()), TsFanOut::queue_bytes_for(1_000_000)).unwrap();
+        fan.start().unwrap();
+        let (host, viewer) = (HostLink::new(&keys, &addresses).unwrap(), ViewerLink::new(&keys, &addresses, 0).unwrap());
+        assert_eq!((host.ipv4_port(), viewer.ipv4_port()), (Some(addresses.ipv4_port), Some(addresses.ipv4_port)));
+        Pc { host, viewer, child, child_port, fan, _encoder: encoder }
+    };
+    let (a, b) = (pc("320x180"), pc("256x144"));
+    for (from, to) in [(&a, &b), (&b, &a)] {
+        let sid = keys::new_id();
+        from.host.add_session(&sid, &to.viewer.candidates(), from.child_port, None).unwrap();
+        to.viewer.start_session(&sid, &from.host.candidates()).unwrap();
+    }
+    assert!(wait_for(|| a.viewer.state() == LinkState::Connected && b.viewer.state() == LinkState::Connected, 5000));
+    assert_eq!(a.viewer.path().map(|path| path.port()), b.viewer.ipv4_port());
+    let watch = |pc: &Pc| probe(&ffprobe, pc.viewer.local_port(), &keys, LATENCY_MS, "stream=codec_name,width");
+    let (at_a, at_b) = thread::scope(|scope| {
+        let (at_a, at_b) = (scope.spawn(|| watch(&a)), scope.spawn(|| watch(&b)));
+        (at_a.join().unwrap(), at_b.join().unwrap())
+    });
+    assert!(at_a.contains("codec_name=hevc") && at_a.contains("width=256"), "a watches b: {at_a}");
+    assert!(at_b.contains("codec_name=hevc") && at_b.contains("width=320"), "b watches a: {at_b}");
+    for pc in [&a, &b] {
+        pc.viewer.dispose();
+        pc.child.dispose();
+        pc.fan.dispose();
+        pc.host.dispose();
+    }
 }

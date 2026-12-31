@@ -35,6 +35,7 @@ pub mod upnp;
 mod util;
 pub mod viewer_link;
 pub mod viewer_session;
+mod wan_socket;
 mod xml;
 
 pub use cancel::CancelToken;

@@ -17,7 +17,7 @@ use hdrcast_p2p::local_addresses::{self, AddressCandidate};
 use hdrcast_p2p::peer_session::{ENDED_FOR_GOOD, PUNCH_DEADLINE_US, SILENCE_TIMEOUT_US};
 use hdrcast_p2p::{echo_protocol, HostLink, HostSessionInfo, LinkAddresses, LinkState, Outgoing, PeerSession, ViewerLink};
 
-use common::{hex, loopback, loopback_v4, random_keys, round_trip, unhex, vectors, wait_for, EchoChild, StatefulFirewall};
+use common::{free_udp_port, hex, loopback, loopback_v4, random_keys, round_trip, srt_round_trip, unhex, vectors, wait_for, EchoChild, SrtChild, StatefulFirewall};
 
 // ---- ControlPacketTests -----------------------------------------------------------------------------
 
@@ -502,6 +502,96 @@ fn removing_a_session_tells_the_viewer_and_ending_one_tells_the_host() {
     let ended = closed_rx.recv_timeout(Duration::from_secs(2)).expect("the viewer's BYE closes the host's session");
     assert_eq!((ended.sid.as_str(), ended.reason.as_str()), (sid2.as_str(), "the other side ended the session"));
     assert_eq!(viewer.reason(), "bye");
+}
+
+/// Two PCs whose routers forward one port each, so everything goes through it: both share, and each watches the other.
+/// Both connections then run between the same two addresses (docs/design.md §8.7).
+#[test]
+fn two_pcs_watch_each_other_through_one_port_each() {
+    let keys = random_keys();
+    let on_port = |port: u16| LinkAddresses { ipv4_port: port, ..loopback_v4() };
+    let (port_a, port_b) = (free_udp_port(), free_udp_port());
+    let (host_a, host_b) = (HostLink::new(&keys, &on_port(port_a)).unwrap(), HostLink::new(&keys, &on_port(port_b)).unwrap());
+    let (viewer_a, viewer_b) = (ViewerLink::new(&keys, &on_port(port_a), 0).unwrap(), ViewerLink::new(&keys, &on_port(port_b), 0).unwrap());
+    assert_eq!([host_a.ipv4_port(), viewer_a.ipv4_port(), host_b.ipv4_port(), viewer_b.ipv4_port()], [port_a, port_a, port_b, port_b].map(Some));
+    let (child_a, child_b) = (SrtChild::new("a", 0xA0), SrtChild::new("b", 0xB0));
+    let watch = |viewer: &ViewerLink, host: &HostLink, child: &SrtChild| {
+        let sid = keys::new_id();
+        host.add_session(&sid, &viewer.candidates(), child.port(), None).unwrap();
+        viewer.start_session(&sid, &host.candidates()).unwrap();
+        sid
+    };
+    let a_watches_b = watch(&viewer_a, &host_b, &child_b);
+    let b_watches_a = watch(&viewer_b, &host_a, &child_a);
+    assert!(wait_for(|| viewer_a.state() == LinkState::Connected && viewer_b.state() == LinkState::Connected, 5000));
+
+    assert_eq!(srt_round_trip(viewer_a.local_port(), 1, "hello"), "b: hello");
+    assert_eq!(srt_round_trip(viewer_b.local_port(), 2, "hello"), "a: hello");
+    // a player that connects again has another SRT socket
+    assert_eq!(srt_round_trip(viewer_a.local_port(), 3, "again"), "b: again");
+    assert_eq!(srt_round_trip(viewer_b.local_port(), 4, "again"), "a: again");
+
+    // the side channel names its session
+    let heard: Arc<Mutex<Vec<String>>> = Arc::default();
+    let note = |who: &'static str| {
+        let heard = heard.clone();
+        move |payload: &[u8]| heard.lock().unwrap().push(format!("{who} {}", String::from_utf8_lossy(payload)))
+    };
+    viewer_a.set_side_handler(Arc::new(note("viewer a")));
+    viewer_b.set_side_handler(Arc::new(note("viewer b")));
+    let (at_a, at_b) = (note("host a"), note("host b"));
+    host_a.set_side_handler(Arc::new(move |_, payload| at_a(payload)));
+    host_b.set_side_handler(Arc::new(move |_, payload| at_b(payload)));
+    assert!(viewer_a.send_side(b"1") && viewer_b.send_side(b"2") && host_a.send_side(&b_watches_a, b"3") && host_b.send_side(&a_watches_b, b"4"));
+    assert!(wait_for(|| heard.lock().unwrap().len() == 4, 2000), "{:?}", heard.lock().unwrap());
+    let mut all = heard.lock().unwrap().clone();
+    all.sort();
+    assert_eq!(all, ["host a 2", "host b 1", "viewer a 4", "viewer b 3"]);
+
+    // a stops watching: what b watches goes on
+    viewer_a.dispose();
+    assert!(wait_for(|| host_b.session_count() == 0, 2000));
+    assert_eq!(srt_round_trip(viewer_b.local_port(), 5, "still here"), "a: still here");
+    // and watches again, from the same port
+    let viewer_a = ViewerLink::new(&keys, &on_port(port_a), 0).unwrap();
+    assert_eq!(viewer_a.ipv4_port(), Some(port_a));
+    watch(&viewer_a, &host_b, &child_b);
+    assert!(wait_for(|| viewer_a.state() == LinkState::Connected, 5000));
+    assert_eq!(srt_round_trip(viewer_a.local_port(), 6, "back"), "b: back");
+    // a stops sharing: what it watches goes on
+    host_a.dispose();
+    assert!(wait_for(|| viewer_b.state() == LinkState::Closed, 2000));
+    assert_eq!(srt_round_trip(viewer_a.local_port(), 7, "alone"), "b: alone");
+}
+
+#[test]
+fn a_second_viewer_does_not_get_the_shared_port_and_a_link_can_change_ports() {
+    let keys = random_keys();
+    let port = free_udp_port();
+    let addresses = LinkAddresses { ipv4_port: port, ..loopback_v4() };
+    let first = ViewerLink::new(&keys, &addresses, 0).unwrap();
+    assert_eq!((first.ipv4_port(), first.ipv4_port_error()), (Some(port), None));
+    let second = ViewerLink::new(&keys, &addresses, 0).unwrap();
+    let other = second.ipv4_port().unwrap();
+    assert_ne!(other, port);
+    assert!(second.ipv4_port_error().is_some_and(|why| why.contains("another connection of HdrCast")), "{:?}", second.ipv4_port_error());
+
+    // from another port, with the same player: nothing said about the old port is offered any more
+    second.set_candidate(hdrcast_p2p::SOURCE_ECHO, Some("203.0.113.7:40000".to_string()));
+    let player_port = second.local_port();
+    let next = second.renew_ipv4().unwrap();
+    assert!(next != other && next != port);
+    assert_eq!((second.ipv4_port(), second.local_port()), (Some(next), player_port));
+    assert_eq!(second.candidates(), [format!("127.0.0.1:{next}")]);
+    drop(UdpSocket::bind((Ipv4Addr::LOCALHOST, other)).expect("the old port is free again"));
+    let (host, child) = (HostLink::new(&keys, &loopback_v4()).unwrap(), EchoChild::new());
+    let sid = keys::new_id();
+    host.add_session(&sid, &second.candidates(), child.port(), None).unwrap();
+    second.start_session(&sid, &host.candidates()).unwrap();
+    assert!(wait_for(|| second.state() == LinkState::Connected, 5000));
+    assert_eq!(round_trip(player_port, "hello"), "RE:hello");
+    second.dispose();
+    assert!(second.renew_ipv4().is_err(), "closed for good");
 }
 
 /// Not in the C# tests: closing a link is prompt (the socket threads are woken, not waited out) and says goodbye.

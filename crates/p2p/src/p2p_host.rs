@@ -24,7 +24,7 @@ use crate::cancel::CancelToken;
 use crate::echo_protocol;
 use crate::host_link::{HostLink, HostSessionInfo, HostSideHandler};
 use crate::srt_monitor::SrtStats;
-use crate::link_base::{LinkAddresses, SOURCE_ECHO, SOURCE_ROUTER};
+use crate::link_base::{self, LinkAddresses, SOURCE_ECHO, SOURCE_ROUTER};
 use crate::p2p_diagnostics;
 use crate::peer_session::{LinkState, ENDED_FOR_GOOD};
 use crate::remux_child::RemuxChild;
@@ -536,7 +536,7 @@ impl P2pHost {
     pub fn refuse_for(&self, sid: &str, reason: &str, wait_s: u32) -> bool {
         let Some(pending) = lock(&self.inner.state).pending.remove(sid) else { return false };
         let exchange = pending.device.as_ref().map_or("", |d| d.exchange.as_str()).to_string();
-        self.inner.answer_waiting(sid, false, reason, wait_s, &exchange, None);
+        self.inner.refuse_waiting(sid, reason, wait_s, &exchange);
         true
     }
 
@@ -972,7 +972,7 @@ impl Inner {
                         return;
                     }
                 }
-                network.link.discover_public_ipv4(echo, 1500).ok_or_else(|| format!("no answer from the signaling server's UDP echo at {echo}"))
+                network.link.ask_echo(echo, 1500, &self.cancel).ok_or_else(|| format!("no answer from the signaling server's UDP echo at {echo}"))
             }
             Ok(None) => Err("the signaling server has no IPv4 address".to_string()),
             Err(e) => Err(e.to_string()),
@@ -990,6 +990,7 @@ impl Inner {
                 check.failing = false;
                 check.next = Some(Instant::now() + Duration::from_millis(self.o.echo_interval_ms));
             }
+            Err(_) if self.cancel.is_cancelled() => {}
             Err(why) => {
                 if !check.failing {
                     let action = check.last.map_or_else(|| "no public IPv4 from echo".to_string(), |last| format!("keeping {last}"));
@@ -1029,7 +1030,7 @@ impl Inner {
             }
         };
         let new_port = next.link.ipv4_port()?;
-        let Some(mapped) = next.link.discover_public_ipv4(echo, 1500) else {
+        let Some(mapped) = next.link.ask_echo(echo, 1500, &self.cancel) else {
             lock(&self.state).recovery.last_attempt = Some(Instant::now());
             (self.log)("[p2p] UDP echo did not answer on the new port, keeping the old one");
             return None;
@@ -1127,7 +1128,7 @@ impl Inner {
             } else {
                 (self.log)(&format!("[p2p] {} wanted to join: {refusal}", join.name));
             }
-            self.answer(&join.session_id, false, refusal, &viewer_exchange, None);
+            self.refuse(&join.session_id, refusal, &viewer_exchange);
             return;
         }
 
@@ -1171,7 +1172,7 @@ impl Inner {
         };
         if !refusal.is_empty() {
             let exchange = pending.device.as_ref().map_or("", |d| d.exchange.as_str()).to_string();
-            self.answer(sid, false, refusal, &exchange, None);
+            self.refuse(sid, refusal, &exchange);
             return Err(if refusal == JoinAnswer::REASON_FULL {
                 "this computer already has as many viewers as it takes".to_string()
             } else {
@@ -1233,11 +1234,12 @@ impl Inner {
                 Ok(port) => Some(port),
                 Err(e) => {
                     (self.log)(&format!("[p2p] cannot start ffmpeg for {}: {e}", join.name));
-                    self.answer(&join.session_id, false, JoinAnswer::REASON_BUSY, &viewer_exchange, None);
+                    self.refuse(&join.session_id, JoinAnswer::REASON_BUSY, &viewer_exchange);
                     return Err(format!("cannot start ffmpeg for this viewer: {e}"));
                 }
             }
         };
+        let coming = self.coming_ports(&join); // with nothing slow between this and the first packet to the viewer
         // Pin the network and register the viewer under the same lock as the idle rebind check. A join
         // arriving during a probe either keeps the old sockets or gets the new candidates in its answer.
         let network = {
@@ -1261,7 +1263,7 @@ impl Inner {
             // no local socket for this viewer: the C# apps would have crashed here; refuse the one viewer instead
             (self.log)(&format!("[p2p] cannot open a local socket for {}: {e}", join.name));
             self.end_viewer(&viewer, "the host could not serve this viewer", false);
-            self.answer(&join.session_id, false, JoinAnswer::REASON_BUSY, &viewer_exchange, None);
+            self.refuse(&join.session_id, JoinAnswer::REASON_BUSY, &viewer_exchange);
             self.changed.raise();
             return Err(format!("cannot open a local socket for this viewer: {e}"));
         }
@@ -1276,9 +1278,23 @@ impl Inner {
         } else {
             (self.log)(&format!("[p2p] {} is joining (latency {} ms, candidates {})", join.name, join.latency_ms, join.candidates.join(", ")));
         }
-        self.answer(&join.session_id, true, "", &viewer_exchange, exchange.as_ref());
+        if !coming.is_empty() {
+            (self.log)(&format!("[p2p] this PC's router changes ports: {} is told to expect {}", join.name, coming.join(", ")));
+        }
+        self.welcome(&join.session_id, coming, &viewer_exchange, exchange.as_ref());
         self.changed.raise();
         Ok(control_key)
+    }
+
+    /// Where this PC's packets to a new viewer will come from when its router changes ports, for the answer to the join:
+    /// the number in the live record is an old one by then. Not needed when the router lets the viewer's packets in.
+    fn coming_ports(&self, join: &JoinRequest) -> Vec<String> {
+        let Some(network) = self.network() else { return Vec::new() };
+        let lets_in = self.forwarded_port().is_some() || network.router.as_ref().is_some_and(|router| router.open());
+        if lets_in || !p2p_diagnostics::has_public_ipv4(&join.candidates) {
+            return Vec::new();
+        }
+        network.link.coming_ports(&self.cancel)
     }
 
     /// Joins nobody decided about for [`P2pHost::PENDING_LIMIT`] are refused: their viewers gave up long ago.
@@ -1292,7 +1308,7 @@ impl Inner {
                 .collect()
         };
         for (sid, exchange) in expired {
-            self.answer(&sid, false, JoinAnswer::REASON_TIMEOUT, &exchange, None);
+            self.refuse(&sid, JoinAnswer::REASON_TIMEOUT, &exchange);
         }
     }
 
@@ -1447,7 +1463,12 @@ impl Inner {
             return "; both have IPv6, so something drops UDP (a VPN, or a strict router firewall)".to_string();
         }
         if !p2p_diagnostics::has_public_ipv4(&viewer.candidates) {
-            return "; they have no IPv6 and offered no public IPv4 address".to_string();
+            let without_ipv6 = match (self.has_ipv6(), p2p_diagnostics::has_ipv6(&viewer.candidates)) {
+                (true, _) => "they have no IPv6",
+                (false, true) => "this PC has no IPv6",
+                (false, false) => "neither side has IPv6",
+            };
+            return format!("; {without_ipv6}, and they offered no public IPv4 address (the signaling server's UDP echo did not answer them)");
         }
         match (self.ipv4_open(), self.forwarded_port()) {
             (Some(true) | None, Some(port)) => format!(
@@ -1500,24 +1521,26 @@ impl Inner {
         }
     }
 
-    /// Puts the answer for session `sid`, signed with this computer's device key when it has one.
+    /// Says yes to the join of session `sid`: punch towards this side's candidates, and `coming` after them.
     /// `viewer_exchange` is the exchange key of the join ("" when it had none); `exchange` is ours, when agreed.
-    fn answer(&self, sid: &str, ok: bool, reason: &str, viewer_exchange: &str, exchange: Option<&Exchange>) {
-        self.answer_waiting(sid, ok, reason, 0, viewer_exchange, exchange);
+    fn welcome(&self, sid: &str, coming: Vec<String>, viewer_exchange: &str, exchange: Option<&Exchange>) {
+        let candidates = link_base::offer(self.link_candidates(), coming);
+        self.answer(sid, JoinAnswer { ok: true, candidates, ..JoinAnswer::default() }, viewer_exchange, exchange);
     }
 
-    /// [`Inner::answer`], with a refusal telling the viewer to ask again in `wait_s` seconds (0: not said).
-    fn answer_waiting(&self, sid: &str, ok: bool, reason: &str, wait_s: u32, viewer_exchange: &str, exchange: Option<&Exchange>) {
+    fn refuse(&self, sid: &str, reason: &str, viewer_exchange: &str) {
+        self.refuse_waiting(sid, reason, 0, viewer_exchange);
+    }
+
+    /// [`Inner::refuse`], telling the viewer to ask again in `wait_s` seconds (0: not said).
+    fn refuse_waiting(&self, sid: &str, reason: &str, wait_s: u32, viewer_exchange: &str) {
+        self.answer(sid, JoinAnswer { ok: false, reason: reason.to_string(), wait_s, ..JoinAnswer::default() }, viewer_exchange, None);
+    }
+
+    /// Puts the answer for session `sid`, signed with this computer's device key when it has one.
+    fn answer(&self, sid: &str, answer: JoinAnswer, viewer_exchange: &str, exchange: Option<&Exchange>) {
         let (Some(keys), Some(signal)) = (self.keys.get(), self.signal.get()) else { return };
-        let mut answer = JoinAnswer {
-            session_id: sid.to_string(),
-            ok,
-            reason: reason.to_string(),
-            time_ms: now_ms(),
-            candidates: if ok { self.link_candidates() } else { Vec::new() },
-            device: None,
-            wait_s,
-        };
+        let mut answer = JoinAnswer { session_id: sid.to_string(), time_ms: now_ms(), ..answer };
         if let Some(device) = &self.o.device {
             device::sign_answer(device, exchange, &self.o.group.group_id, viewer_exchange, &mut answer);
         }
@@ -1698,7 +1721,7 @@ pub(crate) fn resolve_ipv4(host: &str) -> io::Result<Option<Ipv4Addr>> {
 mod tests {
     use super::*;
     use hdrcast_core::group::keys;
-    use std::net::UdpSocket;
+    use std::net::{Ipv6Addr, UdpSocket};
 
     #[test]
     fn recovery_needs_two_recent_timeouts_and_respects_success_and_cooldown() {
@@ -1721,9 +1744,13 @@ mod tests {
     }
 
     fn loopback_host(port: u16) -> P2pHost {
+        host_at(LinkAddresses::default(), port)
+    }
+
+    fn host_at(addresses: LinkAddresses, port: u16) -> P2pHost {
         let host = P2pHost::new(
             P2pHostOptions {
-                addresses: Some(LinkAddresses { ipv4_bind: Some(Ipv4Addr::LOCALHOST), ..LinkAddresses::default() }),
+                addresses: Some(LinkAddresses { ipv4_bind: Some(Ipv4Addr::LOCALHOST), ..addresses }),
                 map_router_port: false,
                 fixed_ipv4_port: port,
                 ..P2pHostOptions::default()
@@ -1762,6 +1789,30 @@ mod tests {
         let viewer = lock(&host.inner.state).viewers[&sid].clone();
         lock(&viewer.info).state = ViewerState::Watching;
         assert!(!ready(&host), "an active viewer must keep the old port");
+    }
+
+    #[test]
+    fn a_viewer_without_a_public_ipv4_address_is_explained_by_who_has_no_ipv6() {
+        let explain = |host: &P2pHost, candidates: &[&str]| {
+            let sid = keys::new_id();
+            let candidates = candidates.iter().map(|c| c.to_string()).collect();
+            let join = JoinRequest { session_id: sid.clone(), low_latency: true, candidates, ..JoinRequest::default() };
+            lock(&host.inner.state).pending.insert(sid.clone(), PendingJoin { join, device: None, since: Instant::now() });
+            host.admit(&sid).unwrap();
+            let viewer = lock(&host.inner.state).viewers[&sid].clone();
+            host.inner.explain_failure(&viewer, "no candidate answered")
+        };
+        let without = loopback_host(0);
+        let only_private = explain(&without, &["192.168.77.5:6000"]);
+        assert!(only_private.starts_with("; neither side has IPv6, and they offered no public IPv4 address"), "{only_private}");
+        // the log used to say that they had no IPv6
+        let with_ipv6 = explain(&without, &["[2400::2]:6000", "192.168.77.5:6000"]);
+        assert!(with_ipv6.starts_with("; this PC has no IPv6, and they offered no public IPv4 address"), "{with_ipv6}");
+        if UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).is_ok() {
+            let with = host_at(LinkAddresses { ipv6: Some(Ipv6Addr::LOCALHOST), ..LinkAddresses::default() }, 0);
+            let theirs = explain(&with, &["192.168.77.5:6000"]);
+            assert!(theirs.starts_with("; they have no IPv6, and they offered no public IPv4 address"), "{theirs}");
+        }
     }
 
     #[test]

@@ -107,9 +107,9 @@ pub fn start(app: &Arc<AppState>, host_id: &str) -> Result<(), String> {
     if is_active(app) {
         return Err("A connection test is running already.".to_string());
     }
-    let (group, settings) = {
+    let (group, settings, fixed_port) = {
         let inner = app.inner.lock().unwrap();
-        (inner.group.current().clone(), inner.receiver.clone())
+        (inner.group.current().clone(), inner.receiver.clone(), crate::share::fixed_port_of(&inner.sender))
     };
     if !group.is_configured() {
         return Err("Paste the invite a friend sent you first.".to_string());
@@ -129,6 +129,7 @@ pub fn start(app: &Arc<AppState>, host_id: &str) -> Result<(), String> {
             // no remote control, no keyframe requests, no control mode: just the stream
             device: Some(app.device.clone()),
             map_router_port: state::router_mapping_wanted(),
+            fixed_ipv4_port: fixed_port, // as watching does
             ..ViewerSessionOptions::default()
         },
         app.log_fn(),

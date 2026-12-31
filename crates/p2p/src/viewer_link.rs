@@ -3,6 +3,7 @@
 //! re-joins ([`start_session`](ViewerLink::start_session) again), so mpv can keep retrying the same URL while
 //! the path is rebuilt.
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,13 +14,15 @@ use hdrcast_core::endpoint;
 use hdrcast_core::group::keys::InvalidIdError;
 use hdrcast_core::GroupKeys;
 
+use crate::cancel::CancelToken;
 use crate::control_packet::{self, PeerRole};
-use crate::link_base::{LinkAddresses, LinkCore, LinkEvents};
+use crate::link_base::{LinkAddresses, LinkCore};
 use crate::peer_session::{LinkState, PeerSession, PunchStats};
 use crate::side_channel;
-use crate::srt_monitor::{Lateness, SrtMonitor, SrtStats};
+use crate::srt_monitor::{self, Lateness, SrtMonitor, SrtStats};
 use crate::udp_channel::{mono_clock, UdpChannel};
 use crate::util::{lock, round_half_even, Callbacks};
+use crate::wan_socket::LinkEvents;
 
 /// Receives what the host sends on the side channel. Runs on a network thread.
 pub type ViewerSideHandler = Arc<dyn Fn(&[u8]) + Send + Sync>;
@@ -44,9 +47,14 @@ struct Inner {
     lasting_loss: Mutex<Option<LastingLossHandler>>,
 }
 
+/// The player's SRT sockets that are remembered: it opens a new one every time it connects.
+const SRT_SOCKETS: usize = 8;
+
 struct State {
     session: Option<Arc<PeerSession>>,
     mpv: Option<SocketAddr>,
+    /// The numbers of the player's latest SRT sockets, from its handshakes.
+    srt_sockets: VecDeque<u32>,
     reported: LinkState,
     /// The current session's SRT packets: the host's remux child is the sender, mpv (or ffmpeg) the receiver.
     srt: Arc<SrtMonitor>,
@@ -55,7 +63,7 @@ struct State {
 impl ViewerLink {
     /// `local_port`: mpv's port on 127.0.0.1 (0 = any free port).
     pub fn new(keys: &GroupKeys, addresses: &LinkAddresses, local_port: u16) -> io::Result<ViewerLink> {
-        let core = LinkCore::new(keys, addresses, "p2p-viewer")?;
+        let core = LinkCore::new(keys, addresses, PeerRole::Viewer)?;
         let slot: Arc<OnceLock<Weak<Inner>>> = Arc::new(OnceLock::new());
         let ready = slot.clone();
         let local = UdpChannel::bind(
@@ -70,7 +78,13 @@ impl ViewerLink {
         let inner = Arc::new(Inner {
             core,
             local,
-            state: Mutex::new(State { session: None, mpv: None, reported: LinkState::Punching, srt: Arc::new(SrtMonitor::receiving()) }),
+            state: Mutex::new(State {
+                session: None,
+                mpv: None,
+                srt_sockets: VecDeque::new(),
+                reported: LinkState::Punching,
+                srt: Arc::new(SrtMonitor::receiving()),
+            }),
             bytes_from_host: AtomicU64::new(0),
             state_changed: Callbacks::new(),
             side_handler: Mutex::new(None),
@@ -104,6 +118,11 @@ impl ViewerLink {
         self.inner.core.ipv4_port()
     }
 
+    /// Why the IPv4 socket is not on the port [`LinkAddresses::ipv4_port`] asked for (the system's words).
+    pub fn ipv4_port_error(&self) -> Option<String> {
+        self.inner.core.ipv4_port_error()
+    }
+
     pub fn ipv6_addr(&self) -> Option<SocketAddr> {
         self.inner.core.ipv6_addr()
     }
@@ -130,9 +149,33 @@ impl ViewerLink {
 
     /// Asks the signaling server's UDP echo what address and port it saw for the IPv4 socket: the NAT mapping
     /// peers must punch towards (docs/design.md §8.7). `None` without an IPv4 socket, for an IPv6 server address,
-    /// or when no answer comes within about `timeout_ms` (three tries).
+    /// or when no answer comes within `timeout_ms` (the request is repeated until then).
     pub fn discover_public_ipv4(&self, echo_server: SocketAddr, timeout_ms: u64) -> Option<SocketAddr> {
-        self.inner.core.discover_public_ipv4(echo_server, timeout_ms)
+        self.ask_echo(echo_server, timeout_ms, &CancelToken::new())
+    }
+
+    /// [`discover_public_ipv4`](Self::discover_public_ipv4), given up once `ct` is cancelled.
+    pub(crate) fn ask_echo(&self, echo_server: SocketAddr, timeout_ms: u64, ct: &CancelToken) -> Option<SocketAddr> {
+        self.inner.core.discover_public_ipv4(echo_server, timeout_ms, ct)
+    }
+
+    /// What the echo saw last for the IPv4 socket, if that is no longer ago than `within` (the host's link may have
+    /// asked, on a socket the two share).
+    pub(crate) fn last_mapping(&self, within: Duration) -> Option<SocketAddr> {
+        self.inner.core.last_mapping(within)
+    }
+
+    /// Where the packets to a host will come from when this PC's router changes ports, asked before the first one leaves
+    /// (docs/design.md §8.7). May wait a second for the echo.
+    pub(crate) fn coming_ports(&self, ct: &CancelToken) -> Vec<String> {
+        self.inner.core.coming_ports(ct)
+    }
+
+    /// Goes on with a new IPv4 socket on any free port (returned): the next session is a new flow for every router on the
+    /// way. The IPv6 socket and mpv's port stay. For between two sessions; the echo's and the router's candidates
+    /// belonged to the old port and are gone.
+    pub fn renew_ipv4(&self) -> io::Result<u16> {
+        self.inner.core.renew_ipv4()
     }
 
     pub fn session_id(&self) -> Option<String> {
@@ -207,10 +250,12 @@ impl ViewerLink {
         Ok(())
     }
 
-    /// More host candidates (the answer can carry a fresher list than the live record).
+    /// The host's candidates as its answer gives them: fresher than the live record's, and complete, so when none of
+    /// them works the ports after them are tried too ([`PeerSession::start_guessing`]).
     pub fn add_host_candidates<S: AsRef<str>>(&self, host_candidates: &[S]) {
         if let Some(session) = self.inner.session() {
             session.add_remote_candidates(host_candidates);
+            session.start_guessing(mono_clock::now_us());
         }
     }
 
@@ -301,6 +346,12 @@ impl Inner {
         let (session, srt) = {
             let mut state = lock(&self.state);
             state.mpv = Some(from); // a restarted mpv comes from a new port: follow it
+            if let Some(id) = srt_monitor::handshake_socket(datagram).filter(|id| !state.srt_sockets.contains(id)) {
+                if state.srt_sockets.len() == SRT_SOCKETS {
+                    state.srt_sockets.pop_front();
+                }
+                state.srt_sockets.push_back(id);
+            }
             (state.session.clone(), state.srt.clone())
         };
         let Some(session) = session else { return };
@@ -375,6 +426,14 @@ impl LinkEvents for Inner {
                 handler(missing);
             }
         }
+    }
+
+    fn talks_to(&self, from: SocketAddr) -> bool {
+        self.session().is_some_and(|session| !session.is_over() && session.is_confirmed(from))
+    }
+
+    fn has_srt_socket(&self, id: u32) -> bool {
+        lock(&self.state).srt_sockets.contains(&id)
     }
 
     fn on_tick(&self, now_us: i64) {

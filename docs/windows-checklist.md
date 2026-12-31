@@ -345,12 +345,12 @@ remux 子进程的 `inputbw=5465531`，观众走 `ffmpeg -f data` → 守卫 →
 - [ ] 在线、没人在看时打开：几秒内主播日志 `[app] the fixed port is UDP 18652 now: joining the group again on it`，然后
       `[p2p] fixed port: UDP 18652; the router must forward it to this PC (<局域网地址>) (set up by hand, so UPnP is not asked)`、
       `[p2p] public IPv4 mapping: <公网地址>:18652`（路由器改了端口时多一行 `… viewers also get <公网地址>:18652, the port forwarded by hand`）；
-      没有 `[p2p] router: …` 行。那一行变成"正在用 UDP 18652 开播…"。再关掉：`[app] the fixed port is off now: …`，又用 UPnP。
+      没有 `[p2p] router: …` 行。那一行变成"开播和观看都用 UDP 18652…"。再关掉：`[app] the fixed port is off now: …`，又用 UPnP。
 - [ ] 有人在看时改端口或关掉：那一行写"没人在看时改用 UDP …"（关掉时"没人在看时关闭。"），观众不断；观众都停了以后才重新加入组。
 - [ ] 端口被占：先占住 UDP 18652（`python -c "import socket,time; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(('0.0.0.0',18652)); time.sleep(600)"`），
       再启动 HdrCast：日志 `[p2p] fixed port: UDP 18652 could not be used (…), so this time it is UDP … and the router is asked as usual (UPnP)…`，
       那一行"UDP 18652 被别的程序占用了，这次开播改用 UDP …（UPnP）"。
-- [ ] 单机回环（见下）主播那份打开固定端口：观众照常连上（观看总是用任意端口）。
+- [ ] 单机回环（见下）主播那份打开固定端口：观众照常连上（观众那份没设，用任意端口）。
 - [ ] 真实网络：路由器里加好转发（UDP 18652 → 本机局域网地址的 18652；先在路由器的 DHCP 设置里固定本机地址；NTT 的家庭网关上是 静的IPマスカレード），
       请没有 IPv6、路由器会改端口的朋友加入：主播日志 `connected via IPv4 …`。还是连不上时主播日志写
       `nothing of theirs arrived on UDP 18652: check that the router forwards …`：先看路由器里的转发是不是还指向本机地址。
@@ -458,6 +458,21 @@ Windows 这边当主播，观众是 Mac（Mac 那边的步骤见 macos-checklist
 - [ ] 输入服务是 0.4.1 起设置的（`input-helper.log` 里 `(HdrCastInput revision 3)`）：前台是管理员窗口时上面两项一样。
       0.3.18 设置的（`revision 2`）：设置页显示"重新设置"，管理员窗口里 `Caps Lock` 没反应、日志有 Caps Lock 的那句旧服务提示；普通窗口照常。
 - [ ] 主播是 0.3.18、观众是 0.4.1：`Shift+Caps Lock` 只开关大写锁定（和以前一样），别的照常。
+
+## 28. 路由器会改端口时也能连（0.4.2，design §8.6、§8.7）
+
+对方：没有 IPv6，路由器会改端口（对方的日志里 `public IPv4 mapping` 的端口和 `this PC offers` 里局域网地址的端口不一样）。先看看对方用的是哪个版本，再开始。
+
+- [ ] **观看也用固定端口**：这边打开固定端口（路由器里转发好了），对方开播，这边观看：几秒内连上，这边日志
+      `[p2p] this PC offers: …; UDP 18652 is the port forwarded by hand`，没有 `[p2p] router: …` 行。对方是 0.4.1 也行。
+- [ ] **边分享边观看**：对方正在看这边时，这边再去看对方：两边的画面都正常，日志里没有 `could not be used`。这边停止观看，对方那边不断；
+      再看一次又能连上。对方先断开、这边继续看也一样。
+- [ ] 正在观看时做连接测试：测试照常出结果，日志 `[p2p] fixed port: UDP 18652 could not be used (another connection of HdrCast is using it), so this time it is UDP …`，正在看的不断。
+- [ ] **没有转发**：这边关掉固定端口，路由器里的转发也先停用（UPnP 本来就能用的路由器先关掉 UPnP），两边互相各看一次：能连上。
+      对方也更新了的话，对方当主播时，对方日志 `[p2p] this PC's router changes ports: <这边> is told to expect …`。
+- [ ] 连不上时：两边的失败日志里有 `other ports tried=32`（收到过对方的包就没有）；观众下一次加入前写 `[p2p] trying again from another UDP port: … -> …`，
+      播放器窗口不用重开。固定端口开着时没有这一行。
+- [ ] 双方的路由器都保持端口，或者都有 IPv6：和以前一样几秒内连上，没有 `is told to expect`。
 
 ## 单机回环（不碰真实群组、路由器和朋友）
 

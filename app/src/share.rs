@@ -556,8 +556,8 @@ pub fn group_changed(app: &Arc<AppState>) {
     autostart(app);
 }
 
-/// The port the settings forward by hand (0 = none; docs/network.md §1.1).
-fn fixed_port_of(sender: &SenderSettings) -> u16 {
+/// The port the settings forward by hand (0 = none; docs/network.md §1.1). Watching uses it as well.
+pub fn fixed_port_of(sender: &SenderSettings) -> u16 {
     u16::try_from(sender.fixed_port).ok().filter(|port| SenderSettings::FIXED_PORTS.contains(&i32::from(*port))).unwrap_or(0)
 }
 

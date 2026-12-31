@@ -112,7 +112,7 @@
 | 提示 | 怎么办 |
 |---|---|
 | This PC has no IPv6 internet connection | 在路由器里打开 IPv6，或者找运营商；test-ipv6.com 可以看状态。如果后面还有 *the host offered no public IPv4 address*，说明根本没试 IPv4：告诉信令服务器的维护者它的 UDP 18651 端口没开。 |
-| … the host's PC only takes IPv4 from routers that keep ports … | 你的路由器会换端口，而主播那边没开放：请主播点防火墙旁边的 **放行…**，并确认他们路由器的 UPnP 是开着的（路由器的 UPnP 不好用时：手动转发一个端口，**设置 → 网络 → 固定端口**）。或者打开 IPv6。 |
+| … the host's PC only takes IPv4 from routers that keep ports … | 你的路由器会换端口，而主播那边没开放。0.4.2 起 HdrCast 会自己多试几个端口，先把两边都更新了再试；还是不行，就请主播点防火墙旁边的 **放行…**，并确认他们路由器的 UPnP 是开着的（路由器的 UPnP 不好用时：手动转发一个端口，**设置 → 网络 → 固定端口**）。或者打开 IPv6。 |
 | … although the host takes IPv4 from any port … | 你电脑上有东西拦了 UDP：VPN、代理或游戏加速器（Clash TUN、UU 等）。关掉它，或者让 HdrCast 绕过它。 |
 | The host's PC has no IPv6 internet connection | 主播那边需要 IPv6（同样的办法，在他们那边做）。 |
 | Neither side has IPv6 … | 至少一方需要 IPv6；后半句说明了 IPv4 为什么没通。 |

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use hdrcast_core::group::keys;
 use hdrcast_p2p::control_packet::{self, ControlType, PeerRole};
-use hdrcast_p2p::peer_session::{MAX_REMOTE_CANDIDATES, PUNCH_DEADLINE_US};
+use hdrcast_p2p::peer_session::{GUESS_AFTER_US, GUESS_AHEAD, MAX_REMOTE_CANDIDATES, PUNCH_DEADLINE_US, PUNCH_INTERVAL_US};
 use hdrcast_p2p::upnp::{self, PortMappingOptions, PortMappingState, RouterPortMapping, UpnpGateway};
 use hdrcast_p2p::{local_addresses, p2p_diagnostics, CancelToken, LinkState, LogFn, PeerSession};
 
@@ -344,6 +344,13 @@ impl Router {
         to.ip() == self.public
     }
 
+    /// Another socket behind this router sends something somewhere: the number it gets.
+    fn give_away(&mut self) -> u16 {
+        let port = self.base_port + self.next;
+        self.next += 1;
+        port
+    }
+
     /// The public source of a packet this side sends to `to`; opens its pinhole.
     fn send(&mut self, to: SocketAddr) -> SocketAddr {
         let mut port = self.base_port;
@@ -460,6 +467,153 @@ fn a_host_behind_a_symmetric_nat_reaches_a_viewer_that_takes_ipv4_from_any_port(
     let learned: SocketAddr = "198.51.100.3:20885".parse().unwrap();
     assert_eq!(viewer.selected(), Some(learned));
     assert!(!viewer.is_advertised(learned));
+}
+
+/// [`nat_pair`] between two peers that try other ports as well: `host_names` and `viewer_names` are the public addresses
+/// each side names, its own port inside the house being another one.
+fn guessing_pair(host_names: &[String], viewer_names: &[String]) -> (PeerSession, PeerSession) {
+    let keys = vectors::keys();
+    let sid = keys::new_id();
+    let host = PeerSession::new(&keys, &sid, PeerRole::Host, 0).unwrap();
+    let viewer = PeerSession::new(&keys, &sid, PeerRole::Viewer, 0).unwrap();
+    host.add_remote_candidates(&["192.168.77.5:62909"]);
+    host.add_remote_candidates(viewer_names);
+    host.start_guessing(0);
+    viewer.add_remote_candidates(&["192.168.1.3:62001"]);
+    viewer.add_remote_candidates(host_names);
+    viewer.start_guessing(0);
+    (host, viewer)
+}
+
+/// What a peer names whose router counts up: the port a new socket was given just now, and the next three.
+fn just_asked(router: &mut Router) -> Vec<String> {
+    let port = router.give_away();
+    (0..4).map(|ahead| format!("{}:{}", router.public, port + ahead)).collect()
+}
+
+#[test]
+fn a_router_that_changes_ports_is_outguessed_by_the_other_side() {
+    // `busy`: how many numbers it gave to others since the echo saw its port
+    for (host_changes, busy) in [(true, 0), (true, 5), (true, 31), (false, 0), (false, 5), (false, 31)] {
+        let mut host_router = Router::new("203.0.113.65", 50331, host_changes, false);
+        let mut viewer_router = Router::new("198.51.100.3", 20833, !host_changes, false);
+        let (host, viewer) = guessing_pair(&[host_router.advertised()], &[viewer_router.advertised()]);
+        let changing = if host_changes { &mut host_router } else { &mut viewer_router };
+        for _ in 0..busy {
+            changing.give_away();
+        }
+        let real = SocketAddr::new(changing.public, changing.base_port + busy + 1);
+        nat_run(&host, &mut host_router, &viewer, &mut viewer_router, 1_500_000);
+
+        let case = format!("host changes ports: {host_changes}, busy: {busy}");
+        assert_eq!((host.state(), viewer.state()), (LinkState::Connected, LinkState::Connected), "{case}");
+        let guesser = if host_changes { &viewer } else { &host };
+        assert_eq!(guesser.selected(), Some(real), "{case}");
+        assert!(!guesser.is_advertised(real), "{case}");
+        assert!(guesser.punch_stats().guessed > u32::from(busy), "{case}: {}", guesser.punch_stats());
+    }
+}
+
+#[test]
+fn a_port_asked_for_just_now_helps_where_the_old_one_is_too_far_away() {
+    // the host has been live for a while: its router has given out 400 numbers since the echo saw its port
+    let run = |ask: bool, guess: bool| {
+        let mut host_router = Router::new("198.51.100.3", 20884, true, false);
+        let mut viewer_router = Router::new("203.0.113.65", 50331, false, false);
+        for _ in 0..400 {
+            host_router.give_away();
+        }
+        let mut names = vec![host_router.advertised()];
+        if ask {
+            names.extend(just_asked(&mut host_router));
+        }
+        let (host, viewer) = if guess {
+            guessing_pair(&names, &[viewer_router.advertised()])
+        } else {
+            // a viewer from before this version, which only tries what it is told
+            let (host, viewer) = nat_pair(&host_router, &viewer_router);
+            viewer.add_remote_candidates(&names);
+            (host, viewer)
+        };
+        nat_run(&host, &mut host_router, &viewer, &mut viewer_router, PUNCH_DEADLINE_US + 500_000);
+        (viewer.state(), viewer.selected().map(|path| path.port()), viewer.punch_stats().guessed)
+    };
+    assert_eq!(run(false, true), (LinkState::Failed, None, u32::from(GUESS_AHEAD)), "20885 to 20916 were tried, 21286 is right");
+    assert_eq!(run(true, true), (LinkState::Connected, Some(21286), 0), "one of the four named ports is right");
+    assert_eq!(run(true, false), (LinkState::Connected, Some(21286), 0), "an older viewer gets in as well");
+}
+
+/// Each side's packets to a guessed port come from a new port themselves, which the other side would have to guess.
+#[test]
+fn when_both_routers_change_ports_nobody_gets_through() {
+    let mut host_router = Router::new("198.51.100.3", 20884, true, false);
+    let mut viewer_router = Router::new("203.0.113.65", 50331, true, false);
+    let (host_names, viewer_names) = (just_asked(&mut host_router), just_asked(&mut viewer_router));
+    let (host, viewer) = guessing_pair(&host_names, &viewer_names);
+    nat_run(&host, &mut host_router, &viewer, &mut viewer_router, PUNCH_DEADLINE_US + 500_000);
+    assert_eq!((host.state(), viewer.state()), (LinkState::Failed, LinkState::Failed));
+    assert!(host.punch_stats().to_string().ends_with("PUNCH_ACK received=0, other ports tried=32"), "{}", host.punch_stats());
+}
+
+/// The other ports a session tries in one round when the other side names `names`, in their order.
+fn other_ports(names: &[&str]) -> Vec<SocketAddr> {
+    let session = PeerSession::new(&vectors::keys(), &keys::new_id(), PeerRole::Viewer, 0).unwrap();
+    session.add_remote_candidates(names);
+    session.start_guessing(0);
+    let mut tried = Vec::new();
+    for tick in 0..13 {
+        // the first round is over after 0.3 s and eight PUNCHes, the next one starts 3 s later
+        tried.extend(session.tick(tick * PUNCH_INTERVAL_US).into_iter().filter(|o| o.guess).map(|o| o.to));
+    }
+    tried
+}
+
+#[test]
+fn the_ports_after_the_last_public_one_are_tried_unless_the_router_keeps_ports() {
+    let ports = |names: &[&str]| other_ports(names).iter().map(|a| a.port()).collect::<Vec<_>>();
+    assert_eq!(ports(&["192.168.1.3:50331", "198.51.100.3:20833"]), (20834..=20865).collect::<Vec<_>>());
+    assert!(other_ports(&["198.51.100.3:20833"]).iter().all(|a| a.ip().to_string() == "198.51.100.3"));
+    // the same number inside and outside: this router keeps ports, or forwards this one
+    assert!(ports(&["192.168.1.3:50331", "198.51.100.3:50331"]).is_empty());
+    assert!(ports(&["192.168.1.3:50331", "[2400::1]:50331"]).is_empty());
+    // the last one is the freshest, and what was named is not tried twice
+    let fresh = ["192.168.1.3:50331", "198.51.100.3:20833", "198.51.100.3:21500", "198.51.100.3:21501", "198.51.100.3:21502"];
+    assert_eq!(ports(&fresh), (21503..=21534).collect::<Vec<_>>());
+    // a forward that keeps the number says nothing about the port the packets leave from
+    assert_eq!(ports(&["192.168.1.3:18652", "198.51.100.3:20833", "198.51.100.3:18652"])[..2], [20834, 20835]);
+    assert_eq!(ports(&["198.51.100.3:65533"]), [65534, 65535], "there are no more");
+}
+
+#[test]
+fn other_ports_wait_for_the_named_ones_and_stop_once_something_has_come() {
+    let keys = vectors::keys();
+    let sid = keys::new_id();
+    let viewer = PeerSession::new(&keys, &sid, PeerRole::Viewer, 0).unwrap();
+    viewer.add_remote_candidates(&["192.168.1.3:50331", "198.51.100.3:20833"]);
+    let at = |now: i64| {
+        let (guesses, named): (Vec<_>, Vec<_>) = viewer.tick(now).into_iter().partition(|o| o.guess);
+        (named.len(), guesses.iter().map(|o| o.to.port()).collect::<Vec<_>>())
+    };
+    // the host's live record may be old: until its answer is there, only what it names is tried
+    for now in [0, 1_000_000, 2_000_000] {
+        assert_eq!(at(now), (2, vec![]));
+    }
+    viewer.start_guessing(2_000_000);
+    assert_eq!(at(2_000_000 + GUESS_AFTER_US - PUNCH_INTERVAL_US), (2, vec![]));
+    assert_eq!(at(2_000_000 + GUESS_AFTER_US), (2, vec![20834, 20835, 20836, 20837]));
+    assert_eq!(at(2_000_000 + GUESS_AFTER_US + PUNCH_INTERVAL_US / 2), (0, vec![]), "with the PUNCHes, not between them");
+    assert_eq!(at(2_000_000 + GUESS_AFTER_US + PUNCH_INTERVAL_US), (2, vec![20838, 20839, 20840, 20841]));
+
+    // over IPv6 the host's packets arrive, but maybe not ours there: IPv4 goes on
+    let packet = |kind| control_packet::build(kind, PeerRole::Host, &keys::id_bytes_of(&sid).unwrap(), 5, 0, &keys.punch_key(&sid));
+    viewer.on_control(&packet(ControlType::Punch), "[2400::1]:50331".parse().unwrap(), 2_450_000);
+    assert_eq!(at(2_500_000), (3, vec![20842, 20843, 20844, 20845]));
+    // over IPv4: now it is known where they come from
+    viewer.on_control(&packet(ControlType::Punch), "198.51.100.3:20839".parse().unwrap(), 2_550_000);
+    for now in [2_600_000, 2_700_000, 9_000_000] {
+        assert_eq!(at(now), (4, vec![]));
+    }
+    assert_eq!(viewer.punch_stats().guessed, 12);
 }
 
 #[test]

@@ -197,6 +197,80 @@ impl EchoChild {
     }
 }
 
+/// The SRT header with what the links read of it: the first word (a data packet's number, or [`SRT_HANDSHAKE`]) and the
+/// SRT socket the packet is for; `rest` follows.
+fn srt_packet(first: u32, to_socket: u32, rest: &[u8]) -> Vec<u8> {
+    let mut packet: Vec<u8> = [first, 0, 0, to_socket].iter().flat_map(|word| word.to_be_bytes()).collect();
+    packet.extend_from_slice(rest);
+    packet
+}
+
+const SRT_HANDSHAKE: u32 = 0x8000_0000;
+
+/// A handshake of SRT socket `from_socket`; a caller sends it to 0, as it does not know the other's number yet.
+fn srt_handshake(from_socket: u32, to_socket: u32) -> Vec<u8> {
+    let mut rest = [0u8; 48];
+    rest[24..28].copy_from_slice(&from_socket.to_be_bytes());
+    srt_packet(SRT_HANDSHAKE, to_socket, &rest)
+}
+
+fn srt_word(packet: &[u8], index: usize) -> u32 {
+    u32::from_be_bytes(packet[index * 4..index * 4 + 4].try_into().unwrap())
+}
+
+/// Stands in for a remux child as [`EchoChild`] does, but talks like SRT: it answers a caller's handshake, and then each
+/// data packet to its socket with "`name`: " and what the packet said, to the caller's socket.
+pub struct SrtChild {
+    channel: UdpChannel,
+}
+
+impl SrtChild {
+    pub fn new(name: &'static str, socket: u32) -> SrtChild {
+        let caller = Mutex::new(0u32);
+        let channel = UdpChannel::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            "srt-child",
+            Box::new(move |io, data, from| {
+                let mut caller = caller.lock().unwrap();
+                if srt_word(data, 0) == SRT_HANDSHAKE && srt_word(data, 3) == 0 {
+                    *caller = srt_word(data, 10);
+                    io.send(&srt_handshake(socket, *caller), from);
+                } else if srt_word(data, 3) == socket {
+                    let said = [name.as_bytes(), b": ", &data[16..]].concat();
+                    io.send(&srt_packet(1, *caller, &said), from);
+                }
+            }),
+        )
+        .unwrap();
+        SrtChild { channel }
+    }
+
+    pub fn port(&self) -> u16 {
+        self.channel.local_addr().port()
+    }
+}
+
+/// A player whose SRT socket is `socket` connects through the viewer's local port and says `text`: what it gets back
+/// ("" when it does not get that far).
+pub fn srt_round_trip(viewer_local_port: u16, socket: u32, text: &str) -> String {
+    let player = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    player.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+    let ask = |packet: &[u8]| -> Option<Vec<u8>> {
+        let mut buffer = [0u8; 2048];
+        for _ in 0..10 {
+            player.send_to(packet, (Ipv4Addr::LOCALHOST, viewer_local_port)).unwrap();
+            if let Ok((n, _)) = player.recv_from(&mut buffer) {
+                assert_eq!(srt_word(&buffer, 3), socket, "a packet for somebody else's player");
+                return Some(buffer[..n].to_vec());
+            }
+        }
+        None
+    };
+    let Some(hello) = ask(&srt_handshake(socket, 0)) else { return String::new() };
+    let listener = srt_word(&hello, 10);
+    ask(&srt_packet(1, listener, text.as_bytes())).map(|reply| String::from_utf8_lossy(&reply[16..]).into_owned()).unwrap_or_default()
+}
+
 /// What "mpv" gets back for `text` sent to the viewer's local port ("" when nothing comes back in 3 s).
 pub fn round_trip(viewer_local_port: u16, text: &str) -> String {
     let mpv = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

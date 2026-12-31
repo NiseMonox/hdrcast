@@ -89,9 +89,9 @@ pub fn start(app: &Arc<AppState>, host_id: &str) -> Result<(), Vec<String>> {
     }
     // a connection test would join the host a second time
     crate::probe::stop(app);
-    let (group, settings) = {
+    let (group, settings, fixed_port) = {
         let inner = app.inner.lock().unwrap();
-        (inner.group.current().clone(), inner.receiver.clone())
+        (inner.group.current().clone(), inner.receiver.clone(), crate::share::fixed_port_of(&inner.sender))
     };
     let mut problems = settings.validate();
     if !group.is_configured() {
@@ -140,6 +140,8 @@ pub fn start(app: &Arc<AppState>, host_id: &str) -> Result<(), Vec<String>> {
             addresses,
             device: Some(app.device.clone()),
             map_router_port: state::router_mapping_wanted(),
+            // the port the router forwards to this computer is open for watching as much as for sharing
+            fixed_ipv4_port: fixed_port,
             ..ViewerSessionOptions::default()
         },
         app.log_fn(),

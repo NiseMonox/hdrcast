@@ -6,6 +6,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use hdrcast_core::group::device::{self, DeviceKey, Exchange};
@@ -16,7 +17,7 @@ use hdrcast_core::{endpoint, GroupConfig, GroupKeys, LiveRecord, SignedEnvelope}
 
 use crate::cancel::CancelToken;
 use crate::echo_protocol;
-use crate::link_base::{LinkAddresses, SOURCE_ECHO, SOURCE_ROUTER};
+use crate::link_base::{self, LinkAddresses, SOURCE_ECHO, SOURCE_ROUTER};
 use crate::p2p_diagnostics;
 use crate::p2p_host::{resolve_ipv4, SideUse};
 use crate::peer_session::{LinkState, PUNCH_DEADLINE_US};
@@ -44,6 +45,11 @@ pub struct ViewerSessionOptions {
     pub map_router_port: bool,
     /// `None` = the real router (tests point it at a stand-in).
     pub router_mapping: Option<PortMappingOptions>,
+    /// The UDP port the user has forwarded to this PC on the router by hand (0 = none), the same one the host side uses
+    /// ([`P2pHostOptions::fixed_ipv4_port`](crate::P2pHostOptions)): a host whose router changes ports reaches this
+    /// viewer through it. Sharing and watching at the same time use the one socket together. When another program has
+    /// the port, it is any free port and `map_router_port` as usual.
+    pub fixed_ipv4_port: u16,
     /// Ask the host for remote control: the join carries "rc", which also tells the host that this viewer
     /// understands the side channel (docs/design.md §8.9).
     pub request_control: bool,
@@ -78,6 +84,7 @@ impl Default for ViewerSessionOptions {
             local_port: 0,
             map_router_port: true,
             router_mapping: None,
+            fixed_ipv4_port: 0,
             request_control: false,
             request_keyframes: false,
             request_low_latency: false,
@@ -106,6 +113,10 @@ pub enum ViewerSessionState {
     Refused = 7,
 }
 
+/// What the echo said for this PC's IPv4 socket stays good this long when a new question gets no answer. (On a shared
+/// socket the host side asks every half minute.)
+const MAPPING_GOOD_FOR: Duration = Duration::from_secs(120);
+
 /// How one join attempt ended.
 enum Attempt {
     Connected,
@@ -123,7 +134,10 @@ struct State {
     state: ViewerSessionState,
     status: String,
     host_name: String,
-    echo_candidate: String,
+    /// What the echo saw for the IPv4 socket in use.
+    mapped: Option<SocketAddr>,
+    /// Packets went from it to a public address of the host: the routers on the way remember that.
+    ipv4_port_used: bool,
     ever_connected: bool,
     ipv4_only_failure: bool,
     /// From the host's live record as of the latest join.
@@ -150,7 +164,8 @@ struct Inner {
     keys: OnceLock<GroupKeys>,
     signal: OnceLock<SignalingClient>,
     link: OnceLock<ViewerLink>,
-    router: OnceLock<RouterPortMapping>,
+    /// The forward of the IPv4 port in use; another one when the port changes.
+    router: Mutex<Option<Arc<RouterPortMapping>>>,
     thread: Mutex<Option<Worker>>,
     changed: Callbacks<dyn Fn() + Send + Sync>,
     side_handler: Mutex<Option<ViewerSideHandler>>,
@@ -167,7 +182,8 @@ impl ViewerSession {
                     state: ViewerSessionState::Starting,
                     status: "Starting".to_string(),
                     host_name: String::new(),
-                    echo_candidate: String::new(),
+                    mapped: None,
+                    ipv4_port_used: false,
                     ever_connected: false,
                     ipv4_only_failure: false,
                     host_device_key: None,
@@ -184,7 +200,7 @@ impl ViewerSession {
                 keys: OnceLock::new(),
                 signal: OnceLock::new(),
                 link: OnceLock::new(),
-                router: OnceLock::new(),
+                router: Mutex::new(None),
                 thread: Mutex::new(None),
                 changed: Callbacks::new(),
                 side_handler: Mutex::new(None),
@@ -247,9 +263,20 @@ impl ViewerSession {
         self.inner.keys.get().map(|keys| keys.srt_passphrase().to_string()).unwrap_or_default()
     }
 
-    /// The router forward of this PC's IPv4 port (`None` when not asked for, or before [`start`](Self::start)).
-    pub fn router_mapping(&self) -> Option<&RouterPortMapping> {
-        self.inner.router.get()
+    /// The router forward of this PC's IPv4 port (`None` when not asked for, before [`start`](Self::start), or on the
+    /// port that was forwarded by hand).
+    pub fn router_mapping(&self) -> Option<Arc<RouterPortMapping>> {
+        self.inner.router()
+    }
+
+    /// The port of the IPv4 socket towards the host. It changes when a join found no way through.
+    pub fn ipv4_port(&self) -> Option<u16> {
+        self.inner.link.get().and_then(ViewerLink::ipv4_port)
+    }
+
+    /// The port forwarded by hand ([`ViewerSessionOptions::fixed_ipv4_port`]) when the IPv4 socket got it.
+    pub fn forwarded_port(&self) -> Option<u16> {
+        self.inner.forwarded_port()
     }
 
     /// The last attempt failed on IPv4 alone and the host's side is not known to be open: if the host's router
@@ -378,7 +405,12 @@ impl Inner {
         }
         let keys = self.o.group.keys()?;
         let signal = SignalingClient::for_group(&self.o.group)?;
-        let link = ViewerLink::new(&keys, &self.o.addresses.clone().unwrap_or_else(LinkAddresses::detect), self.o.local_port)?;
+        let mut addresses = self.o.addresses.clone().unwrap_or_else(LinkAddresses::detect);
+        let fixed = self.o.fixed_ipv4_port;
+        if fixed != 0 {
+            addresses.ipv4_port = fixed;
+        }
+        let link = ViewerLink::new(&keys, &addresses, self.o.local_port)?;
         let weak = Arc::downgrade(self);
         link.on_state_changed({
             let weak = weak.clone();
@@ -406,29 +438,26 @@ impl Inner {
                 }
             })
         });
-        (self.log)(&format!("[p2p] this PC offers: {}{}", link.candidates().join(", "), if link.has_ipv6() { "" } else { "  (no IPv6)" }));
         let ipv4_port = link.ipv4_port();
+        let forwarded = fixed != 0 && ipv4_port == Some(fixed);
+        if let (true, false, Some(port)) = (fixed != 0, forwarded, ipv4_port) {
+            (self.log)(&format!(
+                "[p2p] fixed port: UDP {fixed} could not be used ({}), so this time it is UDP {port}{}",
+                link.ipv4_port_error().unwrap_or_else(|| "taken".to_string()),
+                if self.o.map_router_port { " and the router is asked as usual (UPnP)" } else { "" }
+            ));
+        }
+        (self.log)(&format!(
+            "[p2p] this PC offers: {}{}{}",
+            link.candidates().join(", "),
+            if link.has_ipv6() { "" } else { "  (no IPv6)" },
+            if forwarded { format!("; UDP {fixed} is the port forwarded by hand") } else { String::new() }
+        ));
         let _ = self.keys.set(keys);
         let _ = self.signal.set(signal);
         let _ = self.link.set(link);
-
-        if let (true, Some(port)) = (self.o.map_router_port, ipv4_port) {
-            let router = RouterPortMapping::new(port, self.o.router_mapping.clone(), self.log.clone());
-            router.on_changed({
-                let weak = weak.clone();
-                move || {
-                    let Some(session) = weak.upgrade() else { return };
-                    if let (Some(router), Some(link)) = (session.router.get(), session.link.get()) {
-                        let candidate = router.external().filter(|_| router.open()).map(|external| endpoint::format(&SocketAddr::V4(external)));
-                        link.set_candidate(SOURCE_ROUTER, candidate);
-                    }
-                    session.changed.raise();
-                }
-            });
-            let _ = self.router.set(router);
-            if let Some(router) = self.router.get() {
-                router.start();
-            }
+        if let (false, Some(port)) = (forwarded, ipv4_port) {
+            self.ask_router(port);
         }
 
         let session = self.clone();
@@ -440,12 +469,73 @@ impl Inner {
         lock(&self.state).host_name.clone()
     }
 
-    fn run(&self) {
+    fn router(&self) -> Option<Arc<RouterPortMapping>> {
+        lock(&self.router).clone()
+    }
+
+    fn forwarded_port(&self) -> Option<u16> {
+        let fixed = self.o.fixed_ipv4_port;
+        (fixed != 0 && self.link.get()?.ipv4_port() == Some(fixed)).then_some(fixed)
+    }
+
+    /// The router lets packets from anywhere through to the IPv4 socket, by hand or by UPnP.
+    fn router_lets_in(&self) -> bool {
+        self.forwarded_port().is_some() || self.router().is_some_and(|router| router.open())
+    }
+
+    /// Has the router forward `port`, the IPv4 socket's (in the background; what it says becomes a candidate).
+    fn ask_router(self: &Arc<Self>, port: u16) {
+        if !self.o.map_router_port {
+            return;
+        }
+        let router = Arc::new(RouterPortMapping::new(port, self.o.router_mapping.clone(), self.log.clone()));
+        let weak = Arc::downgrade(self);
+        router.on_changed(move || {
+            let Some(session) = weak.upgrade() else { return };
+            // not when this port was left meanwhile
+            if let (Some(router), Some(link)) = (session.router().filter(|router| router.port() == port), session.link.get()) {
+                let candidate = router.external().filter(|_| router.open()).map(|external| endpoint::format(&SocketAddr::V4(external)));
+                link.set_candidate(SOURCE_ROUTER, candidate);
+            }
+            session.changed.raise();
+        });
+        *lock(&self.router) = Some(router.clone());
+        router.start();
+    }
+
+    /// For joining again after packets went to the host's public address. A router that changes ports keeps the number it
+    /// chose for the packets between two ports, and that one falls further and further behind what can be told or
+    /// guessed: from another port of this PC, the next join gets a new number on either side. A port that the router
+    /// lets everybody in on is kept.
+    fn leave_used_port(self: &Arc<Self>, link: &ViewerLink) {
+        if !std::mem::take(&mut lock(&self.state).ipv4_port_used) || self.router_lets_in() {
+            return;
+        }
+        let Some(old) = link.ipv4_port() else { return };
+        let port = match link.renew_ipv4() {
+            Ok(port) => port,
+            Err(e) => {
+                (self.log)(&format!("[p2p] could not open another UDP port: {e}, keeping {old}"));
+                return;
+            }
+        };
+        lock(&self.state).mapped = None;
+        (self.log)(&format!("[p2p] trying again from another UDP port: {old} -> {port}"));
+        let router = lock(&self.router).take();
+        if let Some(router) = router {
+            // it may be waiting for the router
+            let _ = thread::Builder::new().name("p2p-upnp-end".to_string()).spawn(move || router.dispose());
+        }
+        self.ask_router(port);
+    }
+
+    fn run(self: &Arc<Self>) {
         let ct = &self.cancel;
         let Some(link) = self.link.get() else { return };
         let mut echo_tried = false;
         let mut failures: u32 = 0;
         while !ct.is_cancelled() {
+            self.leave_used_port(link);
             if self.o.discover_public_ipv4 {
                 // before every join: the echo may have been opened meanwhile, and the router may have dropped the
                 // mapping while we waited, so the address the host would punch towards could be stale
@@ -548,18 +638,20 @@ impl Inner {
             return Ok(Attempt::Retry(format!("{} is full ({} viewers)", record.name, record.max_viewers)));
         }
 
+        let candidates = self.offer(link);
         let sid = keys::new_id();
         // punch right away with the advertised candidates
         if link.start_session(&sid, &record.candidates).is_err() {
             return Ok(Attempt::Retry("Not live right now".to_string())); // cannot happen: the id was just made
         }
+        self.note_ipv4_use(&record.candidates);
         let punching_since = Instant::now();
         let mut join = JoinRequest {
             session_id: sid.clone(),
             viewer_id: g.peer_id.clone(),
             name: g.display_name.clone(),
             time_ms: now_ms(),
-            candidates: link.candidates(),
+            candidates,
             latency_ms: self.o.latency_ms,
             overhead_percent: self.o.overhead_percent,
             remote_control: self.o.request_control,
@@ -623,9 +715,9 @@ impl Inner {
                 // A late yes (the host asked its user, or started its stream first): the first punches are about
                 // to give up, so start over now that the host punches too.
                 let _ = link.start_session(&sid, &record.candidates);
-            } else {
-                link.add_host_candidates(&answer.candidates);
             }
+            link.add_host_candidates(&answer.candidates);
+            self.note_ipv4_use(&answer.candidates);
             self.set_state(ViewerSessionState::Punching, format!("Connecting to {}", record.name));
         }
 
@@ -675,6 +767,20 @@ impl Inner {
             link.punch_stats()
         ));
         Ok(Attempt::Retry(why))
+    }
+
+    /// The host's `candidates` are punched from here on.
+    fn note_ipv4_use(&self, candidates: &[String]) {
+        if p2p_diagnostics::has_public_ipv4(candidates) {
+            lock(&self.state).ipv4_port_used = true;
+        }
+    }
+
+    /// What the host is told to punch towards. When this PC's router changes ports, the packets to the host will come from
+    /// one of its next numbers, not from the one the echo saw: those are named too (unless the host's get in anyway).
+    fn offer(&self, link: &ViewerLink) -> Vec<String> {
+        let coming = if self.router_lets_in() { Vec::new() } else { link.coming_ports(&self.cancel) };
+        link_base::offer(link.candidates(), coming)
     }
 
     /// The host's answer to the join of session `sid`; `None` when none came in time.
@@ -733,8 +839,8 @@ impl Inner {
             Err(_) => return false,
         };
         let echo = SocketAddr::new(IpAddr::V4(server), self.o.echo_port);
-        let Some(mapped) = link.discover_public_ipv4(echo, 1500) else {
-            if log_failure {
+        let Some(mapped) = link.ask_echo(echo, 1500, &self.cancel).or_else(|| link.last_mapping(MAPPING_GOOD_FOR)) else {
+            if log_failure && !self.cancel.is_cancelled() {
                 (self.log)(&format!(
                     "[p2p] public IPv4 check: no answer from the signaling server's UDP echo at {} (is UDP {} open on the server?); \
                      without it IPv4 only works inside one network",
@@ -744,11 +850,14 @@ impl Inner {
             }
             return false;
         };
-        let candidate = endpoint::format(&mapped);
-        link.set_candidate(SOURCE_ECHO, Some(candidate.clone()));
-        let previous = std::mem::replace(&mut lock(&self.state).echo_candidate, candidate.clone());
-        if candidate != previous {
-            (self.log)(&format!("[p2p] public IPv4 mapping: {candidate}{}", if previous.is_empty() { String::new() } else { format!(" (was {previous})") }));
+        link.set_candidate(SOURCE_ECHO, Some(endpoint::format(&mapped)));
+        if let Some(port) = self.forwarded_port() {
+            // from anywhere, this port of the public address reaches this PC, whatever port its own packets leave from
+            link.set_candidate(SOURCE_ROUTER, Some(endpoint::format(&SocketAddr::new(mapped.ip(), port))));
+        }
+        let previous = lock(&self.state).mapped.replace(mapped);
+        if previous != Some(mapped) {
+            (self.log)(&format!("[p2p] public IPv4 mapping: {mapped}{}", previous.map(|was| format!(" (was {was})")).unwrap_or_default()));
         }
         true
     }
@@ -781,7 +890,8 @@ impl Inner {
             }
             link.dispose();
         }
-        if let Some(router) = self.router.get() {
+        let router = lock(&self.router).take();
+        if let Some(router) = router {
             router.dispose(); // deletes the router forward (waits for the router, a few seconds at most)
         }
         self.set_state(ViewerSessionState::Stopped, "Stopped".to_string());

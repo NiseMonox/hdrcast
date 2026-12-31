@@ -692,6 +692,21 @@ fn word(datagram: &[u8], index: usize) -> Option<u32> {
     Some(u32::from_be_bytes(bytes.try_into().ok()?))
 }
 
+/// The SRT socket a packet is for: the number that side gave itself in its handshake, or 0 (whoever listens there)
+/// for a caller's handshake. `None` for something too short to be SRT.
+pub(crate) fn destination(datagram: &[u8]) -> Option<u32> {
+    word(datagram, 3)
+}
+
+/// The number the sender of a handshake gives its own SRT socket; `None` for every other packet.
+pub(crate) fn handshake_socket(datagram: &[u8]) -> Option<u32> {
+    let word0 = word(datagram, 0)?;
+    if word0 & CONTROL == 0 || control_type(word0) != TYPE_HANDSHAKE {
+        return None;
+    }
+    word(datagram, 10) // after the header: version, encryption, first sequence number, MTU, window, type
+}
+
 fn control_type(word0: u32) -> u32 {
     (word0 >> 16) & 0x7FFF
 }

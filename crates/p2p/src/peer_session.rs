@@ -2,10 +2,12 @@
 //! driven by a fake clock in tests. Both sides PUNCH every candidate every 100 ms until they get a PUNCH_ACK;
 //! each PUNCH is answered with a PUNCH_ACK to its source, so both firewalls see outbound traffic for the
 //! 5-tuple and open it. An authentic PUNCH from an address the other side never advertised (its router gave the
-//! packets a new port) makes that address a candidate too.
+//! packets a new port) makes that address a candidate too. Such a PUNCH only arrives where this side's own router
+//! takes packets from anywhere, or was told to expect them: so the numbers a router like that is likely to give out
+//! next are tried as well ([`PeerSession::start_guessing`]).
 
 use std::collections::HashSet;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 
 use hdrcast_core::endpoint;
@@ -13,6 +15,7 @@ use hdrcast_core::group::keys::{self, InvalidIdError, ID_BYTES};
 use hdrcast_core::GroupKeys;
 
 use crate::control_packet::{self, ControlType, PeerRole};
+use crate::local_addresses;
 use crate::util::lock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -32,15 +35,26 @@ pub enum LinkState {
 pub struct Outgoing {
     pub data: [u8; control_packet::LENGTH],
     pub to: SocketAddr,
+    /// A PUNCH to a port nobody named (see [`PeerSession::start_guessing`]).
+    pub guess: bool,
+}
+
+impl Outgoing {
+    fn new(data: [u8; control_packet::LENGTH], to: SocketAddr) -> Outgoing {
+        Outgoing { data, to, guess: false }
+    }
 }
 
 /// One session's handshake. Sent means accepted by the local socket, received means authenticated.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PunchStats {
+    /// To the other side's candidates and to where its packets came from.
     pub sent: u32,
     pub send_errors: u32,
     pub received: u32,
     pub acks_received: u32,
+    /// How many other ports were tried (see [`PeerSession::start_guessing`]).
+    pub guessed: u32,
 }
 
 impl std::fmt::Display for PunchStats {
@@ -48,6 +62,9 @@ impl std::fmt::Display for PunchStats {
         write!(f, "PUNCH sent={} received={}, PUNCH_ACK received={}", self.sent, self.received, self.acks_received)?;
         if self.send_errors != 0 {
             write!(f, ", PUNCH send errors={}", self.send_errors)?;
+        }
+        if self.guessed != 0 {
+            write!(f, ", other ports tried={}", self.guessed)?;
         }
         Ok(())
     }
@@ -66,6 +83,16 @@ pub const ENDED_FOR_GOOD: &str = "the other side ended the session for good";
 pub const IPV6_GRACE_US: i64 = 200_000;
 /// Advertised plus learned addresses punched at most (learned ones need an authentic packet).
 pub const MAX_REMOTE_CANDIDATES: usize = 16;
+/// How many of the numbers after the other side's last public port are tried (see [`PeerSession::start_guessing`]).
+/// Of 67 joins from behind one router that counts up, 66 came from at most 8 after the port it had shown, one from 12.
+pub const GUESS_AHEAD: u16 = 32;
+/// The addresses the other side named get this long alone.
+pub const GUESS_AFTER_US: i64 = 300_000;
+/// A few with every PUNCH, the likeliest first: some routers take packets to many of their ports at once for an attack
+/// and shut the sender out.
+const GUESSES_AT_ONCE: usize = 4;
+/// Once all were tried: again after this long, before this side's router forgets that it let them through.
+const GUESS_AGAIN_US: i64 = 3_000_000;
 
 /// Thread-safe: the link's receive threads, its timer and the caller all use the same session.
 pub struct PeerSession {
@@ -84,8 +111,13 @@ struct Inner {
     selected: Option<SocketAddr>,
     rtt_ms: f64,
     remote: Vec<SocketAddr>,
-    advertised: HashSet<SocketAddr>,
+    /// What the other side named, in its order.
+    advertised: Vec<SocketAddr>,
     confirmed: HashSet<SocketAddr>,
+    /// Other ports to try, the next one, and when.
+    guesses: Vec<SocketAddr>,
+    next_guess: usize,
+    guess_at_us: i64,
     acked_v4: Option<(SocketAddr, i64)>,
     last_punch_us: Option<i64>,
     last_send_us: i64,
@@ -95,6 +127,21 @@ struct Inner {
 impl Inner {
     fn is_over(&self) -> bool {
         matches!(self.state, LinkState::Closed | LinkState::Failed)
+    }
+
+    /// The other ports whose turn it is. None once a packet has come in over IPv4: then its source is known.
+    fn guesses_now(&mut self, now_us: i64) -> Vec<SocketAddr> {
+        if self.guesses.is_empty() || now_us < self.guess_at_us || self.confirmed.iter().any(|from| from.is_ipv4()) {
+            return Vec::new();
+        }
+        let end = (self.next_guess + GUESSES_AT_ONCE).min(self.guesses.len());
+        let batch = self.guesses[self.next_guess..end].to_vec();
+        self.next_guess = end;
+        if end == self.guesses.len() {
+            self.next_guess = 0;
+            self.guess_at_us = now_us + GUESS_AGAIN_US;
+        }
+        batch
     }
 
     fn close(&mut self, reason: &str) {
@@ -119,8 +166,11 @@ impl PeerSession {
                 selected: None,
                 rtt_ms: -1.0,
                 remote: Vec::new(),
-                advertised: HashSet::new(),
+                advertised: Vec::new(),
                 confirmed: HashSet::new(),
+                guesses: Vec::new(),
+                next_guess: 0,
+                guess_at_us: 0,
                 acked_v4: None,
                 last_punch_us: None,
                 last_send_us: now_us,
@@ -200,11 +250,27 @@ impl PeerSession {
                 continue;
             }
             let Some(address) = hp.to_socket_addr(0) else { continue };
-            inner.advertised.insert(address);
+            if !inner.advertised.contains(&address) {
+                inner.advertised.push(address);
+            }
             if !inner.remote.contains(&address) && inner.remote.len() < MAX_REMOTE_CANDIDATES {
                 inner.remote.push(address);
             }
         }
+    }
+
+    /// The other side has named all its candidates. If none of them gets through within a moment, the ports after the
+    /// last public one are tried too.
+    ///
+    /// A router that gives every destination a new port mostly counts up. The other side's packets then come from one
+    /// of the numbers after the one it could name, and this side's router drops them, unless something was sent to
+    /// that very port before: one PUNCH to it is enough. (It works when one of the two routers changes ports. When
+    /// both do, each would have to guess what the other makes of its guess.)
+    pub fn start_guessing(&self, now_us: i64) {
+        let mut inner = lock(&self.inner);
+        inner.guesses = likely_ports(&inner.advertised);
+        inner.next_guess = 0;
+        inner.guess_at_us = now_us + GUESS_AFTER_US;
     }
 
     pub fn remote_candidates(&self) -> Vec<SocketAddr> {
@@ -253,7 +319,7 @@ impl PeerSession {
                 if inner.state == LinkState::Punching {
                     lock(&self.punch).received += 1;
                 }
-                output.push(Outgoing { data: self.build(ControlType::PunchAck, now_us, control_packet::ts_of(packet)), to: from });
+                output.push(Outgoing::new(self.build(ControlType::PunchAck, now_us, control_packet::ts_of(packet)), from));
                 inner.last_send_us = now_us;
                 if self.role == PeerRole::Host && inner.selected.is_none() {
                     inner.selected = Some(from);
@@ -337,9 +403,17 @@ impl PeerSession {
             if inner.last_punch_us.is_none_or(|last| now_us - last >= PUNCH_INTERVAL_US) {
                 inner.last_punch_us = Some(now_us);
                 let punch = self.build(ControlType::Punch, now_us, 0);
-                output.extend(inner.remote.iter().map(|&to| Outgoing { data: punch, to }));
+                output.extend(inner.remote.iter().map(|&to| Outgoing::new(punch, to)));
                 if !inner.remote.is_empty() {
                     inner.last_send_us = now_us;
+                }
+                // after the addresses that were named: a router that changes ports gives those the next numbers
+                let from = inner.next_guess;
+                let guesses = inner.guesses_now(now_us);
+                if !guesses.is_empty() {
+                    let mut punch_stats = lock(&self.punch);
+                    punch_stats.guessed = punch_stats.guessed.max((from + guesses.len()) as u32);
+                    output.extend(guesses.into_iter().map(|to| Outgoing { data: punch, to, guess: true }));
                 }
             }
             return output;
@@ -352,7 +426,7 @@ impl PeerSession {
         }
         if let Some(selected) = inner.selected {
             if now_us - inner.last_send_us >= KEEPALIVE_INTERVAL_US {
-                output.push(Outgoing { data: self.build(ControlType::Keepalive, now_us, 0), to: selected });
+                output.push(Outgoing::new(self.build(ControlType::Keepalive, now_us, 0), selected));
                 inner.last_send_us = now_us;
             }
         }
@@ -384,7 +458,7 @@ impl PeerSession {
         }
         let bye = self.build(ControlType::Bye, now_us, echo);
         for _ in 0..3 {
-            output.extend(targets.iter().map(|&to| Outgoing { data: bye, to }));
+            output.extend(targets.iter().map(|&to| Outgoing::new(bye, to)));
         }
         inner.close(reason);
         output
@@ -393,6 +467,27 @@ impl PeerSession {
     fn build(&self, kind: ControlType, now_us: i64, echo: u64) -> [u8; control_packet::LENGTH] {
         control_packet::build(kind, self.role, &self.sid_bytes, now_us.max(1) as u64, echo, &self.punch_key)
     }
+}
+
+/// The ports the packets of whoever named `listed` may come from instead, the likeliest first: the numbers after its
+/// last public IPv4 port. (The last one is the freshest: a host asks for it when a viewer joins.) A public port that is
+/// also the port of a private address in the list stands for a router that keeps the ports its PCs use, or forwards
+/// this one: there is nothing to guess.
+fn likely_ports(listed: &[SocketAddr]) -> Vec<SocketAddr> {
+    let ipv4 = |address: &SocketAddr| match address {
+        SocketAddr::V4(v4) => Some(*v4),
+        SocketAddr::V6(_) => None,
+    };
+    let is_public = |address: &SocketAddrV4| local_addresses::is_public_ipv4(&IpAddr::V4(*address.ip()));
+    let inside: Vec<u16> = listed.iter().filter_map(ipv4).filter(|a| !is_public(a)).map(|a| a.port()).collect();
+    let Some(last) = listed.iter().rev().filter_map(ipv4).find(|a| is_public(a) && !inside.contains(&a.port())) else {
+        return Vec::new();
+    };
+    (1..=GUESS_AHEAD)
+        .filter_map(|ahead| last.port().checked_add(ahead))
+        .map(|port| SocketAddr::new(IpAddr::V4(*last.ip()), port))
+        .filter(|guess| !listed.contains(guess))
+        .collect()
 }
 
 impl std::fmt::Debug for PeerSession {

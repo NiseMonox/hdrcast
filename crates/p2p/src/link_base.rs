@@ -3,19 +3,20 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use hdrcast_core::endpoint;
-use hdrcast_core::group::keys;
-use hdrcast_core::GroupKeys;
+use hdrcast_core::{messages, GroupKeys};
 
+use crate::cancel::CancelToken;
+use crate::control_packet::{self, PeerRole};
+use crate::local_addresses;
 use crate::peer_session::{Outgoing, PeerSession};
-use crate::udp_channel::{mono_clock, PacketFilter, UdpChannel, DEFAULT_BUFFER_BYTES};
+use crate::udp_channel::{mono_clock, PacketFilter};
 use crate::util::{lock, Worker};
-use crate::{control_packet, echo_protocol, local_addresses, side_channel};
+use crate::wan_socket::{LinkEvents, LinkHandle, WanSocket};
 
 /// Where a peer's WAN sockets bind and what it advertises.
 #[derive(Clone)]
@@ -25,7 +26,9 @@ pub struct LinkAddresses {
     /// IPv4 bind address (normally 0.0.0.0); `None` = no IPv4 socket.
     pub ipv4_bind: Option<Ipv4Addr>,
     /// IPv4 port to bind: 0 = any free port. One that cannot be had (another program has it, or Windows
-    /// reserves it) gives any free port instead, and the link's `ipv4_port_error` says why.
+    /// reserves it) gives any free port instead, and the link's `ipv4_port_error` says why. A host's link and a
+    /// viewer's link in one program may ask for the same port: they use one socket together (not with `filter_v4`,
+    /// which belongs to one link).
     pub ipv4_port: u16,
     /// IPv4 address to advertise when bound to 0.0.0.0 (the LAN address); `None` = do not advertise.
     pub ipv4_advertise: Option<Ipv4Addr>,
@@ -76,170 +79,134 @@ pub const SOURCE_ROUTER: &str = "router";
 const BIND_TRIES: u32 = 5;
 const BIND_RETRY: Duration = Duration::from_millis(100);
 
-/// What a role does with what arrives on the WAN sockets and with the timer. Everything is called on a network
-/// thread (the IPv6 socket's, the IPv4 socket's or the timer's).
-pub(crate) trait LinkEvents: Send + Sync {
-    /// A datagram that looks like a control packet (authenticity not yet checked).
-    fn on_control(&self, packet: &[u8], from: SocketAddr);
-    /// A well-formed side-channel datagram (nothing about its session or source checked yet).
-    fn on_side(&self, sid: &str, payload: &[u8], from: SocketAddr);
-    /// Any other datagram (SRT, or garbage).
-    fn on_wan_data(&self, datagram: &[u8], from: SocketAddr);
-    fn on_tick(&self, now_us: i64);
+/// How many of the numbers after a changed port are named along with it. A peer of this version tries more by
+/// itself ([`GUESS_AHEAD`](crate::peer_session::GUESS_AHEAD)), an older one only what it is told.
+const NEXT_PORTS: u16 = 3;
+/// How long somebody who joins may have to wait for [`LinkCore::coming_ports`]. One round trip to the signaling server
+/// is enough, unless packets are lost.
+const COMING_PORTS_MS: u64 = 1000;
+/// A socket that got its public port this short a while ago is as good as a new one.
+const JUST_NOW: Duration = Duration::from_secs(2);
+
+/// `candidates` and then `more`, as many as one message carries.
+pub(crate) fn offer(mut candidates: Vec<String>, more: impl IntoIterator<Item = String>) -> Vec<String> {
+    for candidate in more {
+        if candidates.len() < messages::MAX_CANDIDATES && !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+    candidates
 }
 
 /// The two WAN sockets, the candidate list and the 20 ms timer shared by both roles.
 pub(crate) struct LinkCore {
     keys: GroupKeys,
-    v6: Option<UdpChannel>,
-    v4: Option<UdpChannel>,
+    addresses: LinkAddresses,
+    v6: Option<Arc<WanSocket>>,
+    /// Another one after [`renew_ipv4`](Self::renew_ipv4).
+    v4: RwLock<Option<Arc<WanSocket>>>,
     /// Why the IPv4 socket did not get [`LinkAddresses::ipv4_port`].
     ipv4_port_error: Option<String>,
     candidates: Mutex<Candidates>,
-    shared: Arc<Shared>,
+    handle: Arc<LinkHandle>,
     ticker: Mutex<Option<Worker>>,
-    name: String,
+    name: &'static str,
 }
 
 #[derive(Default)]
 struct Candidates {
-    own: Vec<String>,
+    own_v6: Option<String>,
+    own_v4: Option<String>,
     /// (source, candidate), in the order the sources first spoke.
     learned: Vec<(String, String)>,
 }
 
-/// What the receive threads and the timer need: they outlive nothing, they only hold this.
-struct Shared {
-    disposed: AtomicBool,
-    events: OnceLock<Weak<dyn LinkEvents>>,
-    echo: Mutex<Echo>,
-    echo_answered: Condvar,
-}
-
-#[derive(Default)]
-struct Echo {
-    nonce: Option<[u8; echo_protocol::NONCE_LENGTH]>,
-    server: Option<SocketAddr>,
-    result: Option<SocketAddr>,
-}
-
-impl Shared {
-    fn events(&self) -> Option<Arc<dyn LinkEvents>> {
-        self.events.get()?.upgrade()
-    }
-
-    fn on_wan_receive(&self, datagram: &[u8], from: SocketAddr) {
-        if self.disposed.load(Ordering::Acquire) {
-            return;
-        }
-        if control_packet::looks_like_control(datagram) {
-            if let Some(events) = self.events() {
-                events.on_control(datagram, from);
-            }
-        } else if echo_protocol::looks_like_reply(datagram) {
-            self.on_echo_reply(datagram, from);
-        } else if side_channel::has_magic(datagram) {
-            // Never SRT, even when malformed: an old or confused peer's ffmpeg / mpv must not see it.
-            if let (Some((sid, payload)), Some(events)) = (side_channel::parse(datagram), self.events()) {
-                events.on_side(&sid, payload, from);
-            }
-        } else if let Some(events) = self.events() {
-            events.on_wan_data(datagram, from);
-        }
-    }
-
-    fn on_echo_reply(&self, datagram: &[u8], from: SocketAddr) {
-        let mut echo = lock(&self.echo);
-        let (Some(nonce), Some(server)) = (echo.nonce, echo.server) else { return };
-        if from != server {
-            return;
-        }
-        if let Some(mapped) = echo_protocol::parse_reply(datagram, &nonce) {
-            echo.result = Some(mapped);
-            self.echo_answered.notify_all();
+/// The IPv4 socket on a port that was asked for.
+fn bind_on_port(at: SocketAddr, name: &str, filter: Option<&Arc<dyn PacketFilter>>, link: &Arc<LinkHandle>) -> io::Result<Arc<WanSocket>> {
+    let mut tries = 0;
+    loop {
+        let bound = match filter {
+            Some(filter) => WanSocket::own(at, name, Some(filter.clone()), Some(link)),
+            None => WanSocket::shared(at, link),
+        };
+        tries += 1;
+        match bound {
+            // a socket of ours that was closed a moment ago may take a little longer to let go of the port
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && tries < BIND_TRIES => thread::sleep(BIND_RETRY),
+            result => return result,
         }
     }
 }
 
 impl LinkCore {
     /// Binds the sockets. Nothing that arrives is acted on before [`start`](Self::start).
-    pub fn new(keys: &GroupKeys, addresses: &LinkAddresses, name: &str) -> io::Result<LinkCore> {
-        let shared = Arc::new(Shared {
-            disposed: AtomicBool::new(false),
-            events: OnceLock::new(),
-            echo: Mutex::new(Echo::default()),
-            echo_answered: Condvar::new(),
-        });
-        let mut candidates = Candidates::default();
-        let wan = |bind: SocketAddr, suffix: &str, filter: &Option<Arc<dyn PacketFilter>>| {
-            let shared = shared.clone();
-            UdpChannel::bind_with(
-                bind,
-                &format!("{name}-{suffix}"),
-                filter.clone(),
-                DEFAULT_BUFFER_BYTES,
-                Box::new(move |_, datagram, from| shared.on_wan_receive(datagram, from)),
-            )
+    pub fn new(keys: &GroupKeys, addresses: &LinkAddresses, role: PeerRole) -> io::Result<LinkCore> {
+        let core = LinkCore {
+            keys: keys.clone(),
+            addresses: addresses.clone(),
+            v6: None,
+            v4: RwLock::new(None),
+            ipv4_port_error: None,
+            candidates: Mutex::default(),
+            handle: LinkHandle::new(role),
+            ticker: Mutex::new(None),
+            name: match role {
+                PeerRole::Host => "p2p-host",
+                PeerRole::Viewer => "p2p-viewer",
+            },
         };
+        core.open() // an error drops the core, which closes what was bound
+    }
 
-        let mut v6 = None;
-        if let Some(address) = addresses.ipv6 {
-            let channel = wan(SocketAddr::new(IpAddr::V6(address), 0), "v6", &addresses.filter_v6)?;
-            candidates.own.push(endpoint::format(&channel.local_addr()));
-            v6 = Some(channel);
+    fn open(mut self) -> io::Result<LinkCore> {
+        if let Some(address) = self.addresses.ipv6 {
+            let at = SocketAddr::new(IpAddr::V6(address), 0);
+            let socket = WanSocket::own(at, &format!("{}-v6", self.name), self.addresses.filter_v6.clone(), Some(&self.handle))?;
+            lock(&self.candidates).own_v6 = Some(endpoint::format(&socket.local_addr()));
+            self.v6 = Some(socket);
         }
-        let mut v4 = None;
-        let mut ipv4_port_error = None;
-        if let Some(bind) = addresses.ipv4_bind {
-            let mut channel = None;
-            if addresses.ipv4_port != 0 {
-                let at = SocketAddr::new(IpAddr::V4(bind), addresses.ipv4_port);
-                // a socket of ours that was closed a moment ago may take a little longer to let go of the port
-                for attempt in 0..BIND_TRIES {
-                    match wan(at, "v4", &addresses.filter_v4) {
-                        Ok(bound) => {
-                            channel = Some(bound);
-                            break;
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::AddrInUse && attempt + 1 < BIND_TRIES => thread::sleep(BIND_RETRY),
-                        Err(e) => {
-                            ipv4_port_error = Some(e.to_string());
-                            break;
-                        }
-                    }
+        if let Some(bind) = self.addresses.ipv4_bind {
+            let mut socket = None;
+            if self.addresses.ipv4_port != 0 {
+                let at = SocketAddr::new(IpAddr::V4(bind), self.addresses.ipv4_port);
+                match bind_on_port(at, &self.ipv4_name(), self.addresses.filter_v4.as_ref(), &self.handle) {
+                    Ok(bound) => socket = Some(bound),
+                    Err(e) => self.ipv4_port_error = Some(e.to_string()),
                 }
             }
-            // an error here drops (and so closes) the IPv6 socket that was just bound
-            let channel = match channel {
-                Some(channel) => channel,
-                None => wan(SocketAddr::new(IpAddr::V4(bind), 0), "v4", &addresses.filter_v4)?,
+            let socket = match socket {
+                Some(socket) => socket,
+                None => self.bind_any_ipv4(bind)?,
             };
-            let advertise = if bind.is_unspecified() { addresses.ipv4_advertise } else { Some(bind) };
-            if let Some(advertise) = advertise {
-                candidates.own.push(endpoint::format(&SocketAddr::new(IpAddr::V4(advertise), channel.local_addr().port())));
-            }
-            v4 = Some(channel);
+            lock(&self.candidates).own_v4 = self.lan_candidate(&socket);
+            self.v4 = RwLock::new(Some(socket));
         }
-        Ok(LinkCore {
-            keys: keys.clone(),
-            v6,
-            v4,
-            ipv4_port_error,
-            candidates: Mutex::new(candidates),
-            shared,
-            ticker: Mutex::new(None),
-            name: name.to_string(),
-        })
+        Ok(self)
+    }
+
+    fn ipv4_name(&self) -> String {
+        format!("{}-v4", self.name)
+    }
+
+    fn bind_any_ipv4(&self, bind: Ipv4Addr) -> io::Result<Arc<WanSocket>> {
+        WanSocket::own(SocketAddr::new(IpAddr::V4(bind), 0), &self.ipv4_name(), self.addresses.filter_v4.clone(), Some(&self.handle))
+    }
+
+    /// Where `socket` is reached inside this PC's own network.
+    fn lan_candidate(&self, socket: &WanSocket) -> Option<String> {
+        let bind = self.addresses.ipv4_bind?;
+        let address = if bind.is_unspecified() { self.addresses.ipv4_advertise? } else { bind };
+        Some(endpoint::format(&SocketAddr::new(IpAddr::V4(address), socket.local_addr().port())))
     }
 
     /// Connects the sockets and the timer to the role's handlers and starts the timer. Call once, when the
     /// role object exists.
     pub fn start(&self, events: Weak<dyn LinkEvents>) -> io::Result<()> {
-        let _ = self.shared.events.set(events);
-        let shared = self.shared.clone();
+        self.handle.connect(events);
+        let handle = self.handle.clone();
         let ticker = Worker::spawn(&format!("{}-tick", self.name), move || {
-            while !shared.disposed.load(Ordering::Acquire) {
-                if let Some(events) = shared.events() {
+            while !handle.is_disposed() {
+                if let Some(events) = handle.events() {
                     // keep ticking; a failed send is retried on the next tick
                     let _ = catch_unwind(AssertUnwindSafe(|| events.on_tick(mono_clock::now_us())));
                 }
@@ -248,6 +215,32 @@ impl LinkCore {
         })?;
         *lock(&self.ticker) = Some(ticker);
         Ok(())
+    }
+
+    fn v4(&self) -> Option<Arc<WanSocket>> {
+        self.v4.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Goes on with a new IPv4 socket on any free port (returned); the old one closes. What was known about the old
+    /// port, the echo's and the router's candidates, goes with it. For a link whose session is over.
+    pub fn renew_ipv4(&self) -> io::Result<u16> {
+        let Some(bind) = self.addresses.ipv4_bind else { return Err(io::ErrorKind::AddrNotAvailable.into()) };
+        let next = self.bind_any_ipv4(bind)?;
+        let port = next.local_addr().port();
+        let old = {
+            let mut slot = self.v4.write().unwrap_or_else(|e| e.into_inner());
+            if self.handle.is_disposed() {
+                return Err(io::ErrorKind::NotConnected.into()); // closed meanwhile: `next` closes with this
+            }
+            let mut candidates = lock(&self.candidates);
+            candidates.own_v4 = self.lan_candidate(&next);
+            candidates.learned.clear();
+            slot.replace(next)
+        };
+        if let Some(old) = old {
+            old.leave(&self.handle);
+        }
+        Ok(port)
     }
 
     pub fn keys(&self) -> &GroupKeys {
@@ -259,11 +252,11 @@ impl LinkCore {
     }
 
     pub fn has_ipv4(&self) -> bool {
-        self.v4.is_some()
+        self.addresses.ipv4_bind.is_some()
     }
 
     pub fn ipv4_port(&self) -> Option<u16> {
-        self.v4.as_ref().map(|channel| channel.local_addr().port())
+        self.v4().map(|socket| socket.local_addr().port())
     }
 
     /// Why the IPv4 socket is not on [`LinkAddresses::ipv4_port`] (the system's words); `None` when it is, or
@@ -273,13 +266,13 @@ impl LinkCore {
     }
 
     pub fn ipv6_addr(&self) -> Option<SocketAddr> {
-        self.v6.as_ref().map(|channel| channel.local_addr())
+        self.v6.as_ref().map(|socket| socket.local_addr())
     }
 
     /// "[v6]:port" and "lan4:port", then the ones set with [`set_candidate`](Self::set_candidate) (duplicates once).
     pub fn candidates(&self) -> Vec<String> {
         let candidates = lock(&self.candidates);
-        let mut all = candidates.own.clone();
+        let mut all: Vec<String> = candidates.own_v6.iter().chain(&candidates.own_v4).cloned().collect();
         for (_, candidate) in &candidates.learned {
             if !all.contains(candidate) {
                 all.push(candidate.clone());
@@ -303,28 +296,33 @@ impl LinkCore {
         }
     }
 
+    /// What arrived on the sockets this link uses (a shared one's other link included).
     pub fn wan_bytes_in(&self) -> u64 {
-        self.v6.as_ref().map_or(0, |c| c.bytes_in()) + self.v4.as_ref().map_or(0, |c| c.bytes_in())
+        self.sockets().map(|socket| socket.bytes_in()).sum()
     }
 
     pub fn wan_bytes_out(&self) -> u64 {
-        self.v6.as_ref().map_or(0, |c| c.bytes_out()) + self.v4.as_ref().map_or(0, |c| c.bytes_out())
+        self.sockets().map(|socket| socket.bytes_out()).sum()
     }
 
-    fn channel(&self, to: SocketAddr) -> Option<&UdpChannel> {
-        if to.is_ipv6() { self.v6.as_ref() } else { self.v4.as_ref() }
+    fn sockets(&self) -> impl Iterator<Item = Arc<WanSocket>> {
+        self.v6.clone().into_iter().chain(self.v4())
+    }
+
+    fn socket_for(&self, to: SocketAddr) -> Option<Arc<WanSocket>> {
+        if to.is_ipv6() { self.v6.clone() } else { self.v4() }
     }
 
     pub fn send_wan(&self, datagram: &[u8], to: SocketAddr) -> bool {
-        self.channel(to).is_some_and(|channel| channel.send(datagram, to))
+        self.socket_for(to).is_some_and(|socket| socket.send(datagram, to))
     }
 
     /// Only the timer sends PUNCH. A candidate of a family we don't have isn't a failed send.
     pub fn send_tick(&self, session: &PeerSession, now_us: i64) {
         for packet in session.tick(now_us) {
-            let Some(channel) = self.channel(packet.to) else { continue };
-            let sent = channel.send(&packet.data, packet.to);
-            if control_packet::type_of(&packet.data) == Some(control_packet::ControlType::Punch) {
+            let Some(socket) = self.socket_for(packet.to) else { continue };
+            let sent = socket.send(&packet.data, packet.to);
+            if !packet.guess && control_packet::type_of(&packet.data) == Some(control_packet::ControlType::Punch) {
                 session.note_punch_sent(sent);
             }
         }
@@ -337,57 +335,53 @@ impl LinkCore {
     }
 
     /// Asks the signaling server's UDP echo what address and port it saw for the IPv4 socket (the NAT mapping
-    /// peers must punch towards; docs/design.md §8.7). `None` without an IPv4 socket, or when no answer comes
-    /// in time.
-    pub fn discover_public_ipv4(&self, echo_server: SocketAddr, timeout_ms: u64) -> Option<SocketAddr> {
-        let v4 = self.v4.as_ref()?;
-        if !echo_server.is_ipv4() {
-            return None;
-        }
-        let nonce: [u8; echo_protocol::NONCE_LENGTH] = keys::random_bytes(echo_protocol::NONCE_LENGTH).try_into().expect("16 bytes");
-        {
-            let mut echo = lock(&self.shared.echo);
-            echo.nonce = Some(nonce);
-            echo.server = Some(echo_server);
-            echo.result = None;
-        }
-        let request = echo_protocol::build_request(&nonce);
-        let slice = Duration::from_millis((timeout_ms / 3).max(100));
-        for _ in 0..3 {
-            if lock(&self.shared.echo).result.is_some() {
-                break;
-            }
-            v4.send(&request, echo_server);
-            let deadline = Instant::now() + slice;
-            let mut echo = lock(&self.shared.echo);
-            while echo.result.is_none() {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    break;
-                }
-                echo = self.shared.echo_answered.wait_timeout(echo, left).unwrap_or_else(|e| e.into_inner()).0;
-            }
-        }
-        let mut echo = lock(&self.shared.echo);
-        echo.nonce = None;
-        echo.result.take()
+    /// peers must punch towards; docs/design.md §8.7). `None` without an IPv4 socket, when no answer comes
+    /// in time, or once `ct` is cancelled.
+    pub fn discover_public_ipv4(&self, echo_server: SocketAddr, timeout_ms: u64, ct: &CancelToken) -> Option<SocketAddr> {
+        self.v4()?.ask_echo(echo_server, Duration::from_millis(timeout_ms), || ct.is_cancelled())
     }
 
-    /// Runs `before_closing` (the role's goodbyes, which still need the sockets), then closes the sockets and
-    /// stops the timer. Does nothing the second time.
+    /// What the echo saw last for the IPv4 socket, if that is no longer ago than `within`: on a shared socket the other
+    /// link may have asked a moment ago.
+    pub fn last_mapping(&self, within: Duration) -> Option<SocketAddr> {
+        self.v4()?.mapping().filter(|mapping| mapping.latest.elapsed() <= within).map(|mapping| mapping.seen)
+    }
+
+    /// Where this PC's packets to somebody new will come from when its router changes ports: one of these. Empty when
+    /// the router keeps the ports its PCs use, and when that is not known. To be asked before the first packet to
+    /// them, which takes the next number. May wait for the echo.
+    ///
+    /// What the echo sees for the socket in use does not tell: the router chose that number when the socket was new,
+    /// maybe hours ago, and has counted on with every connection anybody in this house made. So the echo is asked from
+    /// a new socket, which closes again.
+    pub fn coming_ports(&self, ct: &CancelToken) -> Vec<String> {
+        let Some(socket) = self.v4() else { return Vec::new() };
+        let Some(mapping) = socket.mapping().filter(|mapping| mapping.seen.port() != socket.local_addr().port()) else { return Vec::new() };
+        let latest = if mapping.since.elapsed() < JUST_NOW { Some(mapping.seen) } else { self.next_mapping(mapping.echo, ct) };
+        let Some(latest) = latest else { return Vec::new() };
+        let ports = (0..=NEXT_PORTS).filter_map(|ahead| latest.port().checked_add(ahead));
+        ports.map(|port| endpoint::format(&SocketAddr::new(latest.ip(), port))).collect()
+    }
+
+    fn next_mapping(&self, echo: SocketAddr, ct: &CancelToken) -> Option<SocketAddr> {
+        let socket = WanSocket::own(SocketAddr::new(IpAddr::V4(self.addresses.ipv4_bind?), 0), &format!("{}-probe", self.name), self.addresses.filter_v4.clone(), None).ok()?;
+        let seen = socket.ask_echo(echo, Duration::from_millis(COMING_PORTS_MS), || ct.is_cancelled());
+        socket.close();
+        seen.filter(|seen| seen.port() != socket.local_addr().port())
+    }
+
+    /// Runs `before_closing` (the role's goodbyes, which still need the sockets), then closes the sockets (a shared one
+    /// stays open for the other link) and stops the timer. Does nothing the second time.
     pub fn dispose(&self, before_closing: impl FnOnce()) {
-        if self.shared.disposed.load(Ordering::Acquire) {
+        if self.handle.is_disposed() {
             return;
         }
         let _ = catch_unwind(AssertUnwindSafe(before_closing));
-        if self.shared.disposed.swap(true, Ordering::AcqRel) {
+        if !self.handle.dispose() {
             return;
         }
-        if let Some(channel) = &self.v6 {
-            channel.dispose();
-        }
-        if let Some(channel) = &self.v4 {
-            channel.dispose();
+        for socket in self.sockets() {
+            socket.leave(&self.handle);
         }
         if let Some(ticker) = lock(&self.ticker).take() {
             ticker.join(Duration::from_millis(1000));
@@ -395,17 +389,24 @@ impl LinkCore {
     }
 }
 
+/// A link that could not be put together after its sockets were bound: a shared one must not stay open for it.
+impl Drop for LinkCore {
+    fn drop(&mut self) {
+        self.dispose(|| {});
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control_packet::PeerRole;
     use crate::peer_session::{PunchStats, PUNCH_INTERVAL_US};
+    use hdrcast_core::group::keys;
 
     #[test]
     fn punch_stats_count_socket_results_and_skip_unsupported_candidates() {
         let keys = GroupKeys::new(&[7; 32]).unwrap();
         let addresses = LinkAddresses { ipv4_bind: Some(Ipv4Addr::LOCALHOST), ..LinkAddresses::default() };
-        let core = LinkCore::new(&keys, &addresses, "test-punch").unwrap();
+        let core = LinkCore::new(&keys, &addresses, PeerRole::Host).unwrap();
         let session = PeerSession::new(&keys, &keys::new_id(), PeerRole::Host, 0).unwrap();
         let receiver = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         session.add_remote_candidates(&[receiver.local_addr().unwrap().to_string(), "[::1]:12345".to_string()]);

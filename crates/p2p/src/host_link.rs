@@ -12,13 +12,15 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use hdrcast_core::endpoint;
 use hdrcast_core::GroupKeys;
 
+use crate::cancel::CancelToken;
 use crate::control_packet::{self, PeerRole};
-use crate::link_base::{LinkAddresses, LinkCore, LinkEvents};
+use crate::link_base::{LinkAddresses, LinkCore};
 use crate::peer_session::{LinkState, PeerSession, PunchStats};
 use crate::side_channel;
 use crate::srt_monitor::{SrtMonitor, SrtStats};
 use crate::udp_channel::{mono_clock, UdpChannel};
 use crate::util::{lock, Callbacks};
+use crate::wan_socket::LinkEvents;
 
 /// A snapshot of one viewer session for the UI and the host logic.
 #[derive(Debug, Clone, PartialEq)]
@@ -92,7 +94,7 @@ struct Entry {
 impl HostLink {
     pub fn new(keys: &GroupKeys, addresses: &LinkAddresses) -> io::Result<HostLink> {
         let inner = Arc::new(Inner {
-            core: LinkCore::new(keys, addresses, "p2p-host")?,
+            core: LinkCore::new(keys, addresses, PeerRole::Host)?,
             sessions: Mutex::new(Sessions::default()),
             session_changed: Callbacks::new(),
             side_handler: Mutex::new(None),
@@ -151,17 +153,36 @@ impl HostLink {
 
     /// Asks the signaling server's UDP echo what address and port it saw for the IPv4 socket: the NAT mapping
     /// peers must punch towards (docs/design.md §8.7). `None` without an IPv4 socket, for an IPv6 server address,
-    /// or when no answer comes within about `timeout_ms` (three tries).
+    /// or when no answer comes within `timeout_ms` (the request is repeated until then).
     pub fn discover_public_ipv4(&self, echo_server: SocketAddr, timeout_ms: u64) -> Option<SocketAddr> {
-        self.inner.core.discover_public_ipv4(echo_server, timeout_ms)
+        self.ask_echo(echo_server, timeout_ms, &CancelToken::new())
+    }
+
+    /// [`discover_public_ipv4`](Self::discover_public_ipv4), given up once `ct` is cancelled.
+    pub(crate) fn ask_echo(&self, echo_server: SocketAddr, timeout_ms: u64, ct: &CancelToken) -> Option<SocketAddr> {
+        self.inner.core.discover_public_ipv4(echo_server, timeout_ms, ct)
+    }
+
+    /// Where the packets to a new viewer will come from when this PC's router changes ports, asked before the first one
+    /// leaves (docs/design.md §8.7). May wait a second for the echo.
+    pub(crate) fn coming_ports(&self, ct: &CancelToken) -> Vec<String> {
+        self.inner.core.coming_ports(ct)
+    }
+
+    /// The host's end of session `sid`, punching towards the viewer's candidates (a join names them all).
+    fn new_session<S: AsRef<str>>(&self, sid: &str, viewer_candidates: &[S]) -> io::Result<PeerSession> {
+        let now = mono_clock::now_us();
+        let session = PeerSession::new(self.inner.core.keys(), sid, PeerRole::Host, now)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad session id"))?;
+        session.add_remote_candidates(viewer_candidates);
+        session.start_guessing(now);
+        Ok(session)
     }
 
     /// Starts punching towards a viewer; its data will be forwarded to 127.0.0.1:`child_port`.
     /// A session with the same id is replaced.
     pub fn add_session<S: AsRef<str>>(&self, sid: &str, viewer_candidates: &[S], child_port: u16, tag: Option<String>) -> io::Result<()> {
-        let session = PeerSession::new(self.inner.core.keys(), sid, PeerRole::Host, mono_clock::now_us())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad session id"))?;
-        session.add_remote_candidates(viewer_candidates);
+        let session = self.new_session(sid, viewer_candidates)?;
 
         // The receive thread starts before the entry exists: until then what the child sends is dropped.
         let slot: Arc<OnceLock<Weak<Entry>>> = Arc::new(OnceLock::new());
@@ -194,9 +215,7 @@ impl HostLink {
     /// it is [`send_side`](Self::send_side) / [`send_side_many`](Self::send_side_many). A session with the same id is
     /// replaced.
     pub fn add_direct_session<S: AsRef<str>>(&self, sid: &str, viewer_candidates: &[S], tag: Option<String>) -> io::Result<()> {
-        let session = PeerSession::new(self.inner.core.keys(), sid, PeerRole::Host, mono_clock::now_us())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad session id"))?;
-        session.add_remote_candidates(viewer_candidates);
+        let session = self.new_session(sid, viewer_candidates)?;
         let entry = Arc::new(Entry {
             session,
             local: None,
@@ -431,6 +450,16 @@ impl LinkEvents for Inner {
         entry.srt.from_receiver(datagram);
         let target = *lock(&entry.target);
         local.send(datagram, target);
+    }
+
+    fn talks_to(&self, from: SocketAddr) -> bool {
+        lock(&self.sessions).by_address.get(&from).is_some_and(|entry| !entry.session.is_over())
+    }
+
+    /// The players are the viewers'; a remux child's SRT socket is not told apart (whatever is for no player here is
+    /// for it).
+    fn has_srt_socket(&self, _: u32) -> bool {
+        false
     }
 
     fn on_tick(&self, now_us: i64) {
